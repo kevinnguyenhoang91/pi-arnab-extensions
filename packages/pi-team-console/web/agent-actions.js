@@ -1,10 +1,10 @@
 // The Agents menu is shared by independently granted hub capabilities.
 export function createAgentActions() {
 	const $ = (id) => document.getElementById(id);
-	const actions = $("reload-actions");
-	const toggle = $("reload-toggle");
-	const menu = $("reload-menu");
-	const items = [$("reload-open"), $("layout-edit-open")];
+	const actions = $("agent-actions");
+	const toggle = $("agent-actions-toggle");
+	const menu = $("agent-actions-menu");
+	const items = [$("layout-edit-open")];
 	const visible = () => items.filter((item) => !item.hidden);
 
 	function focusTrigger() {

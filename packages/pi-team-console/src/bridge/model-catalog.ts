@@ -1,9 +1,12 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 type ModelCatalog = Partial<Pick<ExtensionContext["modelRegistry"], "refresh">>;
 const REFRESH_TIMEOUT_MS = 8000;
 
-/** Coalesce overlapping web requests per catalog and bound the wait even if a provider ignores cancellation. */
+/**
+ * Coalesce overlapping web requests per catalog and bound the wait: OMP's refresh takes no signal, so a
+ * provider that never answers only costs the caller the deadline. True when the online refresh finished in time.
+ */
 export function createModelCatalogRefresher(makeSignal = () => AbortSignal.timeout(REFRESH_TIMEOUT_MS)) {
 	const pending = new WeakMap<ModelCatalog, Promise<boolean>>();
 	return (catalog: ModelCatalog): Promise<boolean> => {
@@ -20,9 +23,8 @@ export function createModelCatalogRefresher(makeSignal = () => AbortSignal.timeo
 			signal.addEventListener("abort", onAbort, { once: true });
 		});
 		const refresh = Promise.resolve().then(async () => {
-			if (signal.aborted) return false;
-			const result = await refreshCatalog.call(catalog, { force: true, signal });
-			return !signal.aborted && !result.aborted && result.errors.size === 0;
+			await refreshCatalog.call(catalog, "online");
+			return !signal.aborted;
 		}).catch(() => false); // Provider diagnostics can contain sensitive data; never send them to the browser.
 		const operation = Promise.race([refresh, timedOut]).finally(() => {
 			signal.removeEventListener("abort", onAbort);

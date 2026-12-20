@@ -85,8 +85,8 @@ export function receiveSendResult(result) {
 				if (store.hasNewer) goLatest();
 				else setStick(true);
 			}
-			if (result.notForwarded) notices.set(result.agentKey, "Saved in chat, but not forwarded to Pi.");
-			else if (entry.phase !== "sending") notices.set(result.agentKey, "Saved in chat. Receipt by Pi is not confirmed here.");
+			if (result.notForwarded) notices.set(result.agentKey, "Saved in chat, but not forwarded to the agent.");
+			else if (entry.phase !== "sending") notices.set(result.agentKey, "Saved in chat. Receipt by the agent is not confirmed here.");
 		} else notices.set(result.agentKey, result.error || "Message rejected. Your draft is still here.");
 	} else {
 		entry.phase = result.status === "missing" ? "retry" : "unknown";

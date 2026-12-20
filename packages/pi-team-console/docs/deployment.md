@@ -116,7 +116,7 @@ prompts that the browser chat cannot answer.
 
 Keep the hub on loopback behind a trusted HTTPS proxy and set `server.secure`
 to `true`. For `/agents/` with Tailscale Serve, merge these settings into the
-hub config and restart the hub (Pi bridges reconnect; no Pi reload is needed):
+hub config and restart the hub (bridges reconnect; agents need no restart):
 
 ```json
 {
@@ -247,28 +247,32 @@ to sign in again. Password sessions are not tied to the Google client.
 
 ## Troubleshoot the bridge
 
-Run `/web status` in Pi. An unknown `/web` command means the bridge isn't loaded.
+Run `/web status` in OMP. An unknown `/web` command means the bridge isn't loaded:
+check `omp plugin features pi-arnab-extensions` lists `team-console` as enabled,
+then restart `omp`.
 If it reports that it's waiting for the hub, check that both run on the same
 machine under the same OS user and use the same `PI_TEAM_CONSOLE_DIR` override,
 if any. If a registered agent is missing or appears under **Other sessions**,
 check that the hub and the agents use the same team registry (`PI_TEAM_DIR`, or
 `~/.pi/agentic-team/` by default), and that the registration belongs to the
-current Pi session.
+current session.
 
 If the bridge is connected but **Other sessions** is missing, check the search
 and sidebar filters. The section is shown only when there are matching visible
 unregistered sessions. Check [ephemeral access](configuration.md#access-who-may-see-and-talk-to-which-agent)
 for the signed-in user, especially after adding a second login.
 
-Child sessions (including subagents) and print/JSON runs don't connect. Use
+Subagents (OMP's `task` tool) and print/JSON runs don't connect. Use
 `PI_TEAM_CONSOLE=off` to opt a process out of both the bridge and Console history.
-`/web stop` disconnects until the next start or reload; `/web start` reconnects it.
-The bridge buffers up to 200 messages while disconnected and survives `/reload`.
+`/web stop` disconnects until the next session start or switch; `/web start`
+reconnects it. The bridge buffers up to 200 messages while disconnected. A
+`/new`, `/resume` or fork reconnects as the new session; re-opening the same
+session keeps the connection.
 No history from before the bridge connected is recovered.
 
 ## Launch requirements and troubleshooting
 
-Pi opens as a TUI with the bridge in dedicated tmux. It reads its own settings
+`omp` opens as a TUI with the bridge in dedicated tmux. It reads its own settings
 and credentials; hub-service secrets are not passed to the terminal. With a
 systemd user service, launching requires `/usr/bin/systemd-run` and a working
 user manager to keep the terminals outside the hub's service cgroup. Sessions

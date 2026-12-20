@@ -13,7 +13,6 @@ running yet. What you can see or do depends on [your account’s access](configu
 - [Edit the sidebar layout](#edit-the-sidebar-layout)
 - [Send a message](#sending-a-chat-message)
 - [Use slash commands](#slash-commands-in-the-web-chat)
-- [Reload agents when idle](#reload-agents-when-idle)
 - [Choose a model and thinking level](#choose-a-model-and-thinking-level)
 - [Start or close a session](#start-and-close-unregistered-sessions)
 - [Use the terminal](#use-the-pi-terminal)
@@ -101,26 +100,27 @@ Team tags, access rules, pins, and mutes are not changed by the editor.
   and for subagents their type, effective model, and tokens used so far, cache reads excluded);
   tapping the context pill shows the exact numbers (tokens used of the window,
   tokens left, model; "unknown" right after a compaction, until the next
-  response; it is Pi's estimate, so it can differ a little from the provider's
+  response; it is OMP's estimate, so it can differ a little from the provider's
   count); hovering a pill or a sidebar chip shows the same as a tooltip. The "waiting"
   state names the subagents. Lists keep at most 10 items per kind and show
   "…and N more" beyond that. Watcher commands are never sent, only name, mode
   and interval. Jobs and watchers are named by the `pi-background-jobs` and
-  `pi-watch` status APIs; subagents by the `subagents:*` events.
-- **Waiting for input** appears in the status bar and agent list when a live Pi
-  session reports a blocking extension UI prompt, with the current tool name
-  when known. It is separate
-  from waiting on subagents and clears when the prompt closes or the agent goes
-  offline. Web chat does not mirror prompt text or actions. Respond in Pi,
-  locally or through the [Terminal tab](#use-the-pi-terminal) on an eligible
-  session. Screens that do not emit Pi's `ui_prompt_start` / `ui_prompt_end`
-  events are not detected.
-- **Subagent models**: the top status bar and inline `Agent` and
-  `SubagentWorkflow` chips show reported models, not requested launch settings.
-  The labels appear once the subagent has reported work. Hover or open a chip
-  for the full reported names. If some running subagents have not reported a
-  model, the status bar shows `…` after the models it knows. Inline labels stay
-  in chat history after the subagent finishes.
+  `pi-watch` status APIs. Subagents are OMP's own: those a running `task` call
+  reports, and background `task` jobs of the session (shown with their
+  completion estimate once OMP has one).
+- **Waiting for input** appears in the status bar and agent list while OMP
+  waits on a tool approval or a plan review, with the current tool name when
+  known. It is separate from waiting on subagents and clears when the prompt
+  closes or the agent goes offline. Web chat does not mirror prompt text or
+  actions. Respond in OMP, locally or through the
+  [Terminal tab](#use-the-pi-terminal) on an eligible session. Other dialogs an
+  extension opens are not detected.
+- **Subagent models**: the top status bar and inline `task` chips show the
+  model OMP resolved for each subagent, not requested launch settings. The
+  labels appear once OMP has resolved the model. Hover or open a chip for the
+  full names. If some running subagents have no model yet, the status bar shows
+  `…` after the models it knows. Inline labels stay in chat history after the
+  subagent finishes.
 - **Tasks**: a ☑️ pill ("N open tasks") and a sidebar chip count the agent's
   open tasks (pending or in progress). Tap the pill for up to 20 tasks, with work
   in progress first. Select a row for read-only details: the description,
@@ -128,21 +128,14 @@ Team tags, access rules, pins, and mutes are not changed by the editor.
   and unfinished prerequisites. A prerequisite shows its assignee only when
   different from the selected agent. Cross-agent names, titles, and statuses
   appear only if you can view the associated agent. Imported creator attribution
-  is marked **inferred**. Select the row again to collapse it. Older bridges and
-  legacy providers can still show basic rows.
+  is marked **inferred**. Select the row again to collapse it. Older bridges
+  can still show basic rows.
   [Worklist](../../pi-worklist/README.md), the suite default, counts all open
   tasks assigned to this agent, even beyond the 20 shown. The panel breaks them
   down into **in progress**, **pending** and **blocked**. A task waiting on a
   prerequisite counts only as blocked, even if work has started. The counts
-  update when a teammate makes a change.
-  If [`@tintinweb/pi-tasks`](https://www.npmjs.com/package/@tintinweb/pi-tasks)
-  is enabled, Worklist steps aside and the Console also shows recent completions
-  struck through. The bridge reads the session file `pi-tasks`
-  writes (`<cwd>/.pi/tasks/tasks-<session>.json`, or the one under
-  `~/.pi/agent/tasks/sessions/`, or the `PI_TASKS` override) when a `Task*` tool
-  ends, when a run starts or settles, and a second after a subagent ends. The
-  project-wide (`tasks.json`) and in-memory scopes are not shown. Without either
-  provider nothing appears.
+  update when a teammate makes a change. Without Worklist nothing appears; OMP's
+  built-in `todo` list is not shown.
 
 ### Read and navigate chat
 
@@ -214,15 +207,16 @@ so a lost acknowledgement does not create a second message. Use **Unlock draft**
 to edit or start over; check the chat first if the original outcome is unclear.
 Drafts do not survive a page reload or closing the tab.
 
-Saved in chat does not mean Pi received or ran the message. A hub or bridge
-failure between saving and forwarding can leave a saved message that Pi never
-saw. Retry will not forward a message the hub already saved.
+Saved in chat does not mean the agent received or ran the message. A hub or bridge
+failure between saving and forwarding can leave a saved message that the agent never
+saw. Retry will not forward a message the hub already saved. When OMP does not
+accept a message, the chat shows a note saying so.
 
 ## Slash commands in the web chat
 
 Handled by the bridge and never sent to the model: `/model [list [filter]|<name>]`,
-`/thinking [level]`, `/reload` (queued while busy), `/compact [instructions]`
-(refused while the agent is working, because Pi's compaction would interrupt the
+`/thinking [level]`, `/compact [instructions]`
+(refused while the agent is working, because compaction would interrupt the
 turn), `/compact-at [250k|off|default|global 250k]` (only for agents with `pi-compact-at`), `/stop` (also cancels a running compaction), `/help`. An unknown
 `/command` is rejected. The console trims leading whitespace before checking for
 commands. Paths such as `/home/me/x` are ordinary text. Discord keeps its `!`
@@ -232,39 +226,6 @@ commands.
 listing it. If the refresh fails or times out, the reply warns that the results
 may be cached. `/model <name>` retries a missing model once after refreshing;
 switching to a model already in the catalog does not refresh.
-
-## Reload agents when idle
-
-If your account has [team reload permission](configuration.md#team-reload-permission),
-open **⋯ (Agent actions)** beside **+** and Search in the Agents sidebar and
-choose **Reload agents when idle…**. On a phone, open the Agents drawer first.
-Review the number of eligible agents and how many are busy, then select
-**Queue reloads**. Opening the dialog does not start a reload.
-
-The preview includes connected, active team registrations you can chat with
-and whose bridges support the feature. It does not include unregistered
-sessions, offline agents, or older bridges. Sidebar search and filters do not
-change the scope. A batch can include up to 128 agents. The preview expires
-after a minute, and new arrivals are not added to a confirmed batch.
-
-The hub offers reloads one at a time. Each Pi bridge checks again at execution:
-it waits through turns, compaction, open prompts, queued messages, subagent or
-workflow work reported by supported integrations, and an unsent terminal draft.
-This uses the normal Pi reload without sending a model message. Existing
-background jobs and watches that support Pi reload can continue. The bridge
-cannot detect all local activity: wait for interactive `!` shell commands and
-untracked third-party extension work to finish before confirming.
-
-Open the same menu to see how many agents are waiting, reloading, reloaded,
-skipped, or unconfirmed. Waiting agents are listed by name with the reason the
-hub or bridge reported, such as an open Pi prompt or an unsent terminal draft.
-The draft itself is never sent. Older bridges may only report that they're busy.
-**Cancel waiting reloads** leaves any reload already
-offered alone. An agent that disconnects or loses eligibility while waiting is
-skipped. Waiting requests expire after 15 minutes and are not persisted through
-a hub restart. **Hide** keeps the batch running in the background, as does
-reconnecting the browser. An unconfirmed reload was not acknowledged by the new bridge; the
-hub does not retry it automatically. There is no force option.
 
 ## Choose a model and thinking level
 
@@ -301,7 +262,7 @@ session. The workspace and history still use the full session ID. It is a workin
 directory, **not a sandbox**. Neither closing the session nor console history
 cleanup deletes its files. No extra config is required.
 
-**Close session** requests Pi's graceful shutdown; it is not the **Stop** button
+**Close session** requests OMP's graceful shutdown; it is not the **Stop** button
 that interrupts a turn. It works only on connected, idle, unregistered sessions
 with an updated bridge and no active jobs, watches, subagents, or UI prompt.
 There is no forced kill. Closing preserves the chat under normal ephemeral
@@ -311,17 +272,18 @@ See [session launch settings](configuration.md#session-launch-settings) for cust
 profiles and [launch requirements and troubleshooting](deployment.md#launch-requirements-and-troubleshooting)
 if a session cannot start or connect.
 
-## Use the Pi terminal
+<a name="use-the-pi-terminal"></a>
 
-Open **Terminal** on a connected Pi TUI session to see plain-text snapshots of
+## Use the session terminal
+
+Open **Terminal** on a connected OMP TUI session to see plain-text snapshots of
 its current screen. Scratch sessions still work. Other registered or unregistered
 sessions must run in tmux on the hub's Linux host under the same OS user as the
-hub. Pi can run directly in the pane or as a shell job that owns the foreground
-process group. For scripted launches, `exec pi` avoids leaving a wrapper as the
+hub. `omp` can run directly in the pane or as a shell job that owns the foreground
+process group. For scripted launches, `exec omp` avoids leaving a wrapper as the
 foreground group leader. Synchronized panes and copy mode are not supported.
 The hub trusts local processes on its private bridge socket and the tmux server's
-configuration, including hooks. For an older bridge, run `/reload` when Pi is
-idle or restart Pi normally.
+configuration, including hooks. For an older bridge, restart `omp` when it is idle.
 
 Anyone with `chat` access to an eligible session can see its **unredacted**
 current screen and take keyboard control, including operating menus and approving
@@ -331,15 +293,15 @@ to users you trust with the terminal, not just the chat transcript.
 
 Select **Take keyboard** to send input; only one browser tab controls the pane at
 a time. On desktop, focus the screen before typing. Tab moves browser focus; use
-the keypad's Tab button to send Tab to Pi. On a phone, use the arrow, Enter, Esc,
+the keypad's Tab button to send Tab to OMP. On a phone, use the arrow, Enter, Esc,
 Tab, and Backspace buttons. Use the text field for longer input or a phone keyboard.
-The **Ctrl+C** button sends Ctrl+C to Pi: it can clear the editor, and a second
-press can exit Pi. Your browser’s physical Ctrl+C shortcut is not forwarded.
+The **Ctrl+C** button sends Ctrl+C to OMP: it can clear the editor, and a second
+press can exit OMP. Your browser’s physical Ctrl+C shortcut is not forwarded.
 Release control when done; it also expires after 90 seconds without input.
 
 The mirror shows whatever is visible in the pane, including any previous shell
 text still on screen. It is not a new shell, terminal emulator, or scrollback
-viewer. Pi sessions outside tmux, RPC sessions, and offline sessions are not
+viewer. Sessions outside tmux, RPC sessions, and offline sessions are not
 supported. Snapshots are not added to chat history or sent as
 notifications. Revoking access stops further snapshots and queued keystrokes; it
 cannot undo anything delivered already.

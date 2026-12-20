@@ -60,10 +60,9 @@
           <button class="session-action" id="session-submit" type="submit">Start</button>
         </form>
       </div>
-      <div class="reload-actions" id="reload-actions" hidden>
-        <button class="session-action reload-toggle" id="reload-toggle" type="button" aria-label="Agent actions" title="Agent actions" aria-haspopup="menu" aria-expanded="false" aria-controls="reload-menu"><span aria-hidden="true">⋯</span></button>
-        <div class="reload-menu" id="reload-menu" role="menu" aria-label="Agent actions" hidden>
-          <button id="reload-open" type="button" role="menuitem" tabindex="-1" aria-haspopup="dialog" aria-controls="reload-dialog" hidden>Reload agents when idle…</button>
+      <div class="agent-actions" id="agent-actions" hidden>
+        <button class="session-action agent-actions-toggle" id="agent-actions-toggle" type="button" aria-label="Agent actions" title="Agent actions" aria-haspopup="menu" aria-expanded="false" aria-controls="agent-actions-menu"><span aria-hidden="true">⋯</span></button>
+        <div class="agent-actions-menu" id="agent-actions-menu" role="menu" aria-label="Agent actions" hidden>
           <button id="layout-edit-open" type="button" role="menuitem" tabindex="-1" aria-haspopup="dialog" aria-controls="layout-edit-dialog" hidden>Edit layout…</button>
         </div>
       </div>
@@ -134,21 +133,21 @@
     </div>
     <div class="hint">
       <kbd>Enter</kbd> sends, <kbd>Shift+Enter</kbd> newline. Type <kbd>/</kbd> for commands:
-      <kbd>/model</kbd> <kbd>/thinking</kbd> <kbd>/reload</kbd> <kbd>/compact</kbd> <kbd>/stop</kbd> <kbd>/help</kbd>
+      <kbd>/model</kbd> <kbd>/thinking</kbd> <kbd>/compact</kbd> <kbd>/stop</kbd> <kbd>/help</kbd>
     </div>
   </main>
 
-  <section class="terminal" id="terminal-panel" aria-label="Pi terminal" aria-describedby="terminal-scope" hidden>
-    <p id="terminal-scope">Chat access lets you view unredacted snapshots of the current Pi screen and take keyboard control. No scrollback.</p>
+  <section class="terminal" id="terminal-panel" aria-label="Session terminal" aria-describedby="terminal-scope" hidden>
+    <p id="terminal-scope">Chat access lets you view unredacted snapshots of the current OMP screen and take keyboard control. No scrollback.</p>
     <div class="terminal-toolbar">
       <p id="terminal-status" role="status"></p>
       <button class="session-action" id="terminal-attach" type="button">Attach terminal</button>
       <button class="session-action" id="terminal-control" type="button" hidden>Take keyboard</button>
       <button class="session-action" id="terminal-detach" type="button" hidden>Detach terminal</button>
     </div>
-    <pre class="terminal-screen" id="terminal-screen" tabindex="0" aria-label="Current Pi screen" aria-describedby="terminal-help" hidden></pre>
+    <pre class="terminal-screen" id="terminal-screen" tabindex="0" aria-label="Current OMP screen" aria-describedby="terminal-help" hidden></pre>
     <div class="terminal-keys" id="terminal-keys" hidden>
-      <p id="terminal-help">With keyboard control, focus the screen to type. Tab moves focus; the Tab button sends Tab to Pi.</p>
+      <p id="terminal-help">With keyboard control, focus the screen to type. Tab moves focus; the Tab button sends Tab to OMP.</p>
       <div class="terminal-keypad" role="group" aria-label="Terminal keypad">
         <button class="session-action" type="button" data-terminal-key="Up">Up</button>
         <button class="session-action" type="button" data-terminal-key="Down">Down</button>
@@ -160,7 +159,7 @@
         <button class="session-action" type="button" data-terminal-key="Backspace">Backspace</button>
         <button class="session-action" type="button" data-terminal-key="Ctrl+C" aria-describedby="terminal-interrupt-help">Ctrl+C</button>
       </div>
-      <p id="terminal-interrupt-help">Ctrl+C sends the key to Pi. It can clear the editor; pressing it again can exit Pi.</p>
+      <p id="terminal-interrupt-help">Ctrl+C sends the key to OMP. It can clear the editor; pressing it again can exit OMP.</p>
     </div>
     <form class="terminal-form" id="terminal-form" autocomplete="off" hidden>
       <label for="terminal-text">Literal text</label>
@@ -173,21 +172,6 @@
   </section>
 
   <section class="board" id="board"></section>
-
-  <dialog class="reload-dialog" id="reload-dialog" aria-labelledby="reload-title" aria-describedby="reload-help">
-    <h2 id="reload-title">Reload agents when idle</h2>
-    <p id="reload-help">The server reloads only the agents in the preview, once they are idle. Cancelling does not stop a reload already in progress.</p>
-    <p id="reload-preview" role="status" hidden></p>
-    <div id="reload-progress" role="status" hidden></div>
-    <ul id="reload-waiting" aria-label="Agents waiting to reload" hidden></ul>
-    <p id="reload-feedback" role="status"></p>
-    <div class="reload-buttons">
-      <button class="session-action" id="reload-dismiss" type="button" autofocus>Hide</button>
-      <button class="session-action" id="reload-preview-again" type="button" hidden>Get preview</button>
-      <button class="session-action" id="reload-confirm" type="button" hidden>Queue reloads</button>
-      <button class="session-action" id="reload-cancel" type="button" hidden>Cancel waiting reloads</button>
-    </div>
-  </dialog>
 
   <dialog class="layout-edit-dialog" id="layout-edit-dialog" aria-labelledby="layout-edit-title" aria-describedby="layout-edit-help">
     <h2 id="layout-edit-title">Edit shared Agents layout</h2>

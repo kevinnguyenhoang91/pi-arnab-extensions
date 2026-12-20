@@ -1,23 +1,23 @@
 # pi-team-console
 
 Team Console is an optional, sign-in-protected web interface for working with a
-team of Pi agents. See who is working or needs a decision, pick up conversations,
+team of OMP agents. See who is working or needs a decision, pick up conversations,
 and keep reviews and highlights on a board.
 
 ![Team Console on desktop: expanded Engineering team, collapsed Machine Learning team, active watches, and a merge review](docs/desktop.webp)
 
 The **hub** serves the web app and stores chat history. It runs independently
-of Pi. The **bridge** is an opt-in extension that forwards session activity to
+of OMP. The **bridge** is an opt-in extension that forwards session activity to
 the hub and delivers prompts from the browser. Both run on the same host under
 the same OS account. The separate `team_*` tools work without either one.
 
 The tasks panel shows open work from [Worklist](../pi-worklist/README.md),
-the suite's default task provider. It also supports existing `pi-tasks` session
-files. See [task provider compatibility](../../docs/plugin-compatibility.md).
+the suite's task provider. OMP's built-in `todo` list is not shown.
 
 ## Setup
 
-Use an existing Pi installation, Node.js 22.19 or newer, and a checkout of this
+Use an existing [OMP](https://omp.sh/) installation (19.8 or newer), Node.js
+22.19 or newer for the hub, and a checkout of this
 repository. See [Install and run the extensions](../../docs/installation.md) for
 the suite setup. For your first, personal Console, keep one login and leave
 agent access rules unset. No agent allowlist is needed.
@@ -48,25 +48,29 @@ your PATH, use `npm link --workspace=pi-team-console`.
 
 <a name="2-load-the-bridge-in-pi"></a>
 
-### 2. Connect your Pi sessions
+### 2. Connect your OMP sessions
 
-For a personal setup, add the absolute path to
-`packages/pi-team-console/src/bridge/index.ts` to the existing `extensions`
-array in `~/.pi/agent/settings.json` (create the array if needed; keep the other
-settings). This loads the bridge in new Pi sessions. In an existing **idle**
-session, run `/reload`, then `/web status` to verify the connection. Leave busy
-sessions alone until they are idle. To try the bridge in just one new session
-instead, run this from the repository root:
+For a personal setup, enable the `team-console` feature of the installed
+plugin. OMP stores the feature list you give it, so name the default ones too:
 
 ```bash
-pi -e "$PWD/packages/pi-team-console/src/bridge/index.ts"
+omp plugin features pi-arnab-extensions --set agentic-team,worklist,background-jobs,watch,compact-at,team-console
+```
+
+This loads the bridge in new `omp` sessions. OMP loads extension code once per
+process, so restart running sessions (when idle) to connect them, then run
+`/web status` to verify the connection. To try the bridge in just one new
+session instead, run this from the repository root:
+
+```bash
+omp -e "$PWD/packages/pi-team-console/src/bridge/index.ts"
 ```
 
 With one login and no access rules, you can see all agents in the hub's team
-registry, including offline agents. Connected, unregistered Pi sessions are
-listed under **Other sessions**; expand that section to see them. Only top-level
-TUI and RPC sessions with the bridge loaded connect, not subagents or print/JSON
-runs. Chat from before the bridge was loaded is not imported. If an expected
+registry, including offline agents. Connected, unregistered sessions are
+listed under **Other sessions**; expand that section to see them. Only the main
+agent of a TUI or RPC session with the bridge loaded connects, not subagents
+started with OMP's `task` tool or print/JSON runs. Chat from before the bridge was loaded is not imported. If an expected
 agent is missing, check `/web status`, then follow
 [bridge troubleshooting](docs/deployment.md#troubleshoot-the-bridge).
 
@@ -100,7 +104,7 @@ grant. To keep seeing them yourself, set `access.users.operator.ephemeral` to
 - <a name="slash-commands-in-the-web-chat"></a>[Slash commands in web chat](docs/using-the-console.md#slash-commands-in-the-web-chat)
 - <a name="choose-a-model-and-thinking-level"></a>[Model and thinking-level picker](docs/using-the-console.md#choose-a-model-and-thinking-level)
 - <a name="start-and-close-unregistered-sessions"></a>[Start and close unregistered sessions](docs/using-the-console.md#start-and-close-unregistered-sessions)
-- <a name="use-the-pi-terminal"></a>[Use the Pi terminal](docs/using-the-console.md#use-the-pi-terminal)
+- <a name="use-the-pi-terminal"></a>[Use the session terminal](docs/using-the-console.md#use-the-pi-terminal)
 - <a name="install-as-an-app-and-notifications"></a>[Install the app and turn on notifications](docs/using-the-console.md#install-as-an-app-and-notifications)
 - <a name="agent-tools"></a>[Agent tools](docs/using-the-console.md#agent-tools)
 

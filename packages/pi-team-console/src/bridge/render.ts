@@ -1,8 +1,8 @@
 /**
- * How the web tools look in the Pi terminal. Pi's default row shows a tool call as
+ * How the web tools look in the omp terminal. The default row shows a tool call as
  * truncated JSON, which hides what the agent asked a person to review; these
  * functions give each call a one-line summary and show the card text itself.
- * They are pure (a style adapter is passed in) so they can be tested without Pi's TUI.
+ * They are pure (a style adapter is passed in) so they can be tested without the TUI.
  */
 
 export interface Style {
@@ -69,8 +69,6 @@ export function renderCallText(tool: WebTool, args: ToolArgs | undefined, style:
 export interface ResultOptions {
 	expanded: boolean;
 	isPartial: boolean;
-	/** Formats the "expand" key hint; omitted when unavailable. */
-	expandHint?: string;
 }
 
 /** The result row: the outcome, and for reviews and highlights the card text. */
@@ -104,6 +102,51 @@ export function renderResultText(tool: WebTool, args: ToolArgs | undefined, resu
 		hidden = lines.length - shown.length;
 	}
 	const body = shown.map((line) => style.fg("dim", `  ${line}`));
-	if (hidden > 0) body.push(style.fg("muted", `  … ${hidden} more line${hidden === 1 ? "" : "s"}${options.expandHint ? ` (${options.expandHint})` : ""}`));
+	if (hidden > 0) body.push(style.fg("muted", `  … ${hidden} more line${hidden === 1 ? "" : "s"} (expand the tool output to see all)`));
 	return [`${done}${to ? ` ${style.fg("muted", to)}` : ""}`, ...body].join("\n");
+}
+
+const ANSI = /\x1b\[[0-9;]*m/y;
+const WIDE = /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]|\p{Extended_Pictographic}/u;
+const ZERO_WIDTH = /[\u200B-\u200D\uFE00-\uFE0F]|\p{Mn}/u;
+
+/**
+ * Wraps styled text to `width` terminal cells, the way the terminal's own text rows do: the host cuts rows
+ * wider than the width, so long card lines are broken here instead. Styles open at a break carry on to the next row.
+ */
+export function wrapRows(text: string, width: number): string[] {
+	const max = Math.max(1, Math.floor(width));
+	const rows: string[] = [];
+	for (const line of text.split("\n")) {
+		let row = "";
+		let used = 0;
+		let open = "";
+		for (let i = 0; i < line.length;) {
+			ANSI.lastIndex = i;
+			const escape = ANSI.exec(line);
+			if (escape) {
+				row += escape[0];
+				open = escape[0] === "\x1b[0m" ? "" : open + escape[0];
+				i = ANSI.lastIndex;
+				continue;
+			}
+			const char = String.fromCodePoint(line.codePointAt(i)!);
+			const cells = ZERO_WIDTH.test(char) ? 0 : WIDE.test(char) ? 2 : 1;
+			if (used + cells > max && used > 0) {
+				rows.push(open ? `${row}\x1b[0m` : row);
+				row = open;
+				used = 0;
+			}
+			row += char;
+			used += cells;
+			i += char.length;
+		}
+		rows.push(row);
+	}
+	return rows;
+}
+
+/** A rows object for an OMP renderer: the text, wrapped at whatever width the host draws it. */
+export function textRows(text: string): { render(width: number): string[] } {
+	return { render: (width) => wrapRows(text, width) };
 }

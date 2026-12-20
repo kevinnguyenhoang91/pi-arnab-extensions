@@ -18,8 +18,8 @@ import { MAX_IMAGE_BYTES, sniffImage } from "../image.ts";
 import { isThinkingLevel, MAX_MODEL_FAVORITES, MAX_MODEL_OPTIONS, parseModelPreset, type ModelOption } from "../model-picker.ts";
 import { allowsModelSwitch, webModelArgs } from "../model-switch.ts";
 import { isLayoutAgentId, LayoutDraftError, loadTeamLayout, openTeamLayoutDraft, parseTeamLayout, projectTeamLayout, saveTeamLayoutDraft, type TeamLayout } from "../team-layout.ts";
-import { isSubagentTool, MAX_SUBAGENT_MODELS, reportedModelRef, subagentModelText } from "../subagent-model.ts";
-import { MARK_DETAILS_MAX, MARK_TITLE_MAX, PROTOCOL_VERSION, STATUS_ITEMS_MAX, TASK_ITEMS_MAX, taskBreakdownFor, NOTE_BODY_MAX, TOOL_DETAIL_MAX, excerpt, isReloadBlocker } from "../protocol.ts";
+import { isSubagentTool, MAX_SUBAGENT_MODELS, reportedModelRef } from "../subagent-model.ts";
+import { MARK_DETAILS_MAX, MARK_TITLE_MAX, PROTOCOL_VERSION, STATUS_ITEMS_MAX, TASK_ITEMS_MAX, taskBreakdownFor, NOTE_BODY_MAX, TOOL_DETAIL_MAX, excerpt } from "../protocol.ts";
 import type {
 	AgentState,
 	StatusItem,
@@ -38,8 +38,6 @@ import type {
 	MessageAuthor,
 	ModelReply,
 	ModelRequest,
-	ReloadAgentsRequest,
-	ReloadAgentsUpdate,
 	SessionCloseReply,
 	TerminalRequest,
 	TerminalUpdate,
@@ -62,7 +60,6 @@ import { launchSession, SessionLaunchError } from "./session-launcher.ts";
 import { parseTmuxHint } from "../tmux.ts";
 import { isScratchId, TerminalViews, tmuxTerminal, type TerminalTransport } from "./scratch-terminal.ts";
 import { resolveTmuxPane, type VerifiedTmuxPane } from "./tmux-pane.ts";
-import { RELOAD_MAX_AGENTS, RELOAD_PREVIEW_MS, ReloadQueue, type ReloadTarget } from "./reload-queue.ts";
 
 const COOKIE_NAME = "pi_web_session";
 const MAX_JSON_BODY = 4096;
@@ -287,8 +284,6 @@ export class Hub {
 	private live = new Map<string, LiveAgent>();
 	private browsers = new Set<BrowserConn>();
 	private readonly terminal: TerminalViews<BrowserConn>;
-	private readonly reloadQueue: ReloadQueue;
-	private readonly reloadPreviews = new WeakMap<BrowserConn, { id: string; expiresAt: number; targets: ReloadTarget[] }>();
 	private pendingModels = new Map<string, PendingModelRequest>();
 	private startingSession: { key: string; ready: (connected: boolean) => void } | undefined;
 	private pendingCloses = new Map<string, PendingSessionClose>();
@@ -328,10 +323,6 @@ export class Hub {
 
 	constructor(options: HubOptions) {
 		this.options = options;
-		this.reloadQueue = new ReloadQueue({
-			inspect: (owner, target) => this.inspectReloadTarget(owner, target),
-			onChange: (owner) => this.broadcastReloadStatus(owner),
-		});
 		this.terminal = new TerminalViews(options.terminalTransport ?? tmuxTerminal, (browser, message) => this.sendTerminal(browser, message));
 		const basePath = options.config.server.basePath;
 		this.mountRoot = basePath === "/" ? "/" : `${basePath}/`;
@@ -541,7 +532,6 @@ export class Hub {
 			this.sessions.pruneGoogle((id) => this.google?.sessionPolicy(next, id)),
 		]);
 		for (const browser of this.browsers) {
-			this.reloadPreviews.delete(browser);
 			if (!this.browserAuthenticated(browser)) continue;
 			this.sendLayoutCapability(browser);
 			const { id } = browser.user;
@@ -550,8 +540,6 @@ export class Hub {
 				this.send(browser.ws, { type: "modelSwitchPolicy", ...(revision ? { revision } : {}) });
 			}
 		}
-		this.reloadQueue.step();
-		this.broadcastReloadStatus();
 		this.store.setMaxMessages(next.history.maxMessagesPerAgent);
 		if (JSON.stringify(previous.serverStats) !== JSON.stringify(next.serverStats)) {
 			this.stats.stop();
@@ -659,7 +647,6 @@ export class Hub {
 
 	async stop(): Promise<void> {
 		this.stopped = true;
-		this.reloadQueue.close();
 		this.terminal.stop();
 		this.startingSession?.ready(false);
 		for (const pending of this.pendingCloses.values()) pending.finish("The hub is stopping.");
@@ -763,7 +750,6 @@ export class Hub {
 		for (const key of this.live.keys()) this.rememberEphemeral(key);
 		this.scheduleEphemeralExpiry();
 		// A team change can withdraw access just as a config change can.
-		this.reloadQueue.step();
 		this.broadcastLayoutCapability();
 		this.closeViewsWithoutAccess();
 		if (notify) this.scheduleAgents();
@@ -1146,7 +1132,7 @@ export class Hub {
 		if (!known?.ephemeral && !leavingTeam && (known || archived || !this.ephemeralPolicy.enabled)) return;
 		const scratchName = known?.scratchName ?? (live.scratch ? this.scratchLabel(key, agents) : undefined);
 		this.store.rememberAgent(key, {
-			name: scratchName ?? (basename(live.cwd).slice(0, 120) || "Pi session"),
+			name: scratchName ?? (basename(live.cwd).slice(0, 120) || "OMP session"),
 			...(scratchName ? { scratchName } : {}),
 			cwd: undefined,
 			registryId: undefined,
@@ -1341,7 +1327,6 @@ export class Hub {
 		if (this.agentsTimer || this.stopped) return;
 		this.agentsTimer = setTimeout(() => {
 			this.agentsTimer = undefined;
-			this.reloadQueue.step();
 			this.closeViewsWithoutAccess();
 			void this.broadcastAgents();
 		}, 100);
@@ -1585,11 +1570,6 @@ export class Hub {
 				this.scheduleAgents();
 				return undefined;
 			}
-			case "reloadAgentResult": {
-				const registered = this.registry.get(key);
-				if (registered) this.reloadQueue.reply({ key, pid: agent.pid, registryId: registered.registryId }, ws, message);
-				return undefined;
-			}
 			case "message": {
 				if (!(await this.recordable(key))) return undefined;
 				if (typeof message.text !== "string" || !message.text.trim()) return undefined;
@@ -1632,7 +1612,7 @@ export class Hub {
 				if (typeof message.toolCallId !== "string" || !Array.isArray(message.models)) return undefined;
 				const models = new Set<string>();
 				for (const entry of message.models.slice(0, MAX_SUBAGENT_MODELS)) {
-					const model = reportedModelRef(entry) ?? subagentModelText(entry);
+					const model = reportedModelRef(entry);
 					if (model) models.add(scrubSecrets(model));
 				}
 				if (models.size) await this.updateTool(key, message.toolCallId, { subagentModels: [...models] }, (tool) => isSubagentTool(tool.name));
@@ -1866,84 +1846,6 @@ export class Hub {
 
 	// ── ephemeral lifecycle controls ───────────────────────────────────────────
 
-	private canManageReloads(user: string): boolean {
-		const { users, reloadOperators } = this.options.config;
-		return !this.stopped && Object.hasOwn(users, user) && reloadOperators?.includes(user) === true;
-	}
-
-	private inspectReloadTarget(owner: string, target: ReloadTarget) {
-		const registration = this.registry.get(target.key);
-		const agent = this.live.get(target.key);
-		if (!this.canManageReloads(owner) || !this.registryHealthy || registration?.status !== "active" ||
-			registration.registryId !== target.registryId || !agent || agent.pid !== target.pid ||
-			agent.ws.readyState !== WebSocket.OPEN || typeof agent.status.reloadReady !== "boolean" || !this.canChat(owner, target.key)) return "skip" as const;
-		if (this.sessionClosing(target.key)) return { wait: "session-change" } as const;
-		if (agent.status.waitingForInput) return { wait: "prompt" } as const;
-		if (!agent.status.reloadReady && isReloadBlocker(agent.status.reloadBlocker) && agent.status.reloadBlocker !== "idle-check") return { wait: agent.status.reloadBlocker };
-		if ((agent.status.subagents ?? 0) > 0) return { wait: "subagents" } as const;
-		if (this.sendingPrompts.has(target.key)) return { wait: "queued-messages" } as const;
-		if (agent.status.busy) return { wait: "idle-check" } as const;
-		// An idle-check failure is a snapshot, not an activity with a reliable end event.
-		// Let Pi recheck it locally; the same idle-only offer, retry limits and ACLs apply.
-		return { bridge: agent.ws, uncertain: !agent.status.reloadReady, dispatch: (message: Extract<HubToBridge, { type: "reloadAgent" }>) => this.send(agent.ws, message) };
-	}
-
-	private reloadStatus(user: string): ReloadAgentsUpdate {
-		const enabled = this.canManageReloads(user);
-		const batch = enabled ? this.reloadQueue.status(user) : undefined;
-		if (!batch) return { type: "reloadAgents", enabled };
-		const waitingAgents: NonNullable<ReloadAgentsUpdate["waitingAgents"]> = [];
-		if (this.registryHealthy) for (const target of this.reloadQueue.waiting(user)) {
-			const agent = this.registry.get(target.key);
-			if (agent?.status !== "active" || agent.registryId !== target.registryId || !this.canChat(user, target.key)) continue;
-			waitingAgents.push({ label: (this.store.alias(target.key) || agent.name).slice(0, 120), reason: target.reason });
-		}
-		return { type: "reloadAgents", enabled, batch, ...(waitingAgents.length ? { waitingAgents } : {}) };
-	}
-
-	private broadcastReloadStatus(owner?: string): void {
-		for (const browser of this.browsers) {
-			if ((owner === undefined || owner === browser.user.id) && this.browserAuthenticated(browser)) this.send(browser.ws, this.reloadStatus(browser.user.id));
-		}
-	}
-
-	private handleReloadRequest(browser: BrowserConn, message: ReloadAgentsRequest): void {
-		const owner = browser.user.id;
-		const respond = (extra: Pick<ReloadAgentsUpdate, "preview" | "error"> = {}) => this.send(browser.ws, { ...this.reloadStatus(owner), ...extra });
-		if (!this.canManageReloads(owner)) return respond();
-		if (message.action === "preview") {
-			if (!this.registryHealthy) return respond({ error: "The team registry is unavailable." });
-			if (this.reloadQueue.active) return respond({ error: "A reload batch is already in progress." });
-			const targets: ReloadTarget[] = [];
-			let busy = 0;
-			for (const [key, registration] of this.registry) {
-				const pid = this.live.get(key)?.pid;
-				if (pid === undefined || !Number.isSafeInteger(pid) || pid < 1) continue;
-				const target = { key, registryId: registration.registryId, pid };
-				const state = this.inspectReloadTarget(owner, target);
-				if (state === "skip") continue;
-				if ("wait" in state || state.uncertain) busy++;
-				targets.push(target);
-				if (targets.length > RELOAD_MAX_AGENTS) return respond({ error: `A batch can include at most ${RELOAD_MAX_AGENTS} agents.` });
-			}
-			const id = randomUUID();
-			const expiresAt = Date.now() + RELOAD_PREVIEW_MS;
-			this.reloadPreviews.set(browser, { id, expiresAt, targets });
-			return respond({ preview: { id, expiresAt, total: targets.length, busy } });
-		}
-		if (message.action === "cancel") {
-			if (typeof message.id !== "string" || !this.reloadQueue.cancel(message.id, owner)) respond({ error: "No matching reload batch." });
-			return;
-		}
-		if (message.action !== "confirm") return respond({ error: "Unknown reload action." });
-		if (typeof message.id === "string" && this.reloadQueue.status(owner)?.id === message.id) return respond();
-		const preview = this.reloadPreviews.get(browser);
-		if (!preview || typeof message.id !== "string" || message.id !== preview.id || Date.now() >= preview.expiresAt) return respond({ error: "Reload preview expired. Review the targets again." });
-		this.reloadPreviews.delete(browser);
-		if (!preview.targets.length) return respond({ error: "No reload-capable agents are available." });
-		if (!this.reloadQueue.start(preview.id, owner, preview.targets)) return respond({ error: "A reload batch is already in progress." });
-	}
-
 	private canManageSessions(user: string): boolean {
 		const { access, users, sessionControls = DEFAULT_SESSION_CONTROLS } = this.options.config;
 		return !this.stopped && this.registryHealthy && this.ephemeralPolicy.enabled && sessionControls.enabled && Object.hasOwn(users, user) &&
@@ -2019,7 +1921,7 @@ export class Hub {
 			const launchSettings = JSON.stringify(settings);
 			const authorized = () => canManage() && JSON.stringify(this.options.config.sessionControls ?? DEFAULT_SESSION_CONTROLS) === launchSettings;
 			await (this.options.sessionLaunch ?? launchSession)({ paths: this.options.paths, settings, profile, key, authorized });
-			if (!(await connected)) return respond("Pi was launched but didn't connect. Check the host terminal before retrying.");
+			if (!(await connected)) return respond("omp was launched but didn't connect. Check the host terminal before retrying.");
 			if (canManage() && this.canSee(user, key) && this.activeAgent(key) && !this.registry.has(key)) return respond(undefined, key);
 			return respond("The session is no longer available to you.");
 		} catch (error) {
@@ -2036,9 +1938,9 @@ export class Hub {
 		if (reply.ok === true) {
 			this.acceptedCloses.set(key, ws);
 			pending.finish();
-		} else pending.finish(reply.reason === "busy" ? "Pi is not idle. Wait for it to finish before closing."
+		} else pending.finish(reply.reason === "busy" ? "The agent is not idle. Wait for it to finish before closing."
 			: reply.reason === "registered" ? "This session is now registered and cannot be closed here."
-				: "The Pi session couldn't accept a shutdown request.");
+				: "The session couldn't accept a shutdown request.");
 	}
 
 	// ── Pi terminals ─────────────────────────────────────────────────────────
@@ -2101,7 +2003,7 @@ export class Hub {
 		if (this.sessionClosing(agentKey)) return fail("This session is closing.");
 		const agent = this.activeAgent(agentKey);
 		if (!agent || agent.ws.readyState !== WebSocket.OPEN) return fail("This agent is not connected.");
-		if (agent.status.modelPicker !== true) return fail("Reload this agent to use the model picker.");
+		if (agent.status.modelPicker !== true) return fail("This agent’s bridge does not support the model picker. Restart its omp with the current pi-team-console to use it.");
 		if (message.type === "modelApply" && agent.status.busy) return fail("The agent is busy. Wait until it is idle to apply.");
 		const preset = message.type === "modelApply" ? parseModelPreset(message.preset) : undefined;
 		if (message.type === "modelApply" && !preset) return fail("Invalid model preset.");
@@ -2144,7 +2046,7 @@ export class Hub {
 		if (reply.ok !== true) return fail(typeof reply.error === "string" ? scrubSecrets(reply.error.slice(0, 200)) : "Model request failed.");
 		const current = parseModelPreset(reply.current);
 		if (reply.type === "modelApplyResult") {
-			if (!current) return fail("Pi did not report the resulting model.");
+			if (!current) return fail("OMP did not report the resulting model.");
 			return this.send(browser.ws, { ...base, type: reply.type, ok: true, current });
 		}
 		if (!Array.isArray(reply.models)) return fail("The agent did not return a model list.");
@@ -2183,7 +2085,6 @@ export class Hub {
 		const users = Object.fromEntries(Object.entries(this.options.config.users).map(([id, entry]) => [id, entry.displayName]));
 		const modelSwitchRevision = this.modelSwitchRevision(user.id);
 		this.send(ws, { type: "hello", user, protocol: PROTOCOL_VERSION, users, modelFavorites: this.store.modelFavorites(user.id), ...(modelSwitchRevision ? { modelSwitchRevision } : {}), sendClock: Date.now() });
-		this.send(ws, this.reloadStatus(user.id));
 		this.sendLayoutCapability(browser);
 		void this.agentsMessage(user.id).then((message) => this.send(ws, message));
 		if (this.stats.configured) {
@@ -2272,7 +2173,6 @@ export class Hub {
 			if (text.length > MAX_TEXT_CHARS) return respond("rejected", `Message too long (max ${MAX_TEXT_CHARS} characters)`);
 			const live = this.activeAgent(key);
 			if (!live) return respond("missing", "This agent is not connected to the web UI.");
-			if (this.reloadQueue.isReloading(key)) return respond("missing", "This agent is reloading. Retry once it reconnects.");
 			const modelArgs = webModelArgs(text);
 			const commandPolicy = () => modelArgs ? this.modelSwitch(user.id) : undefined;
 			if (commandPolicy() !== undefined && live.status.modelSwitchPolicy !== true) {
@@ -2319,7 +2219,6 @@ export class Hub {
 				const count = this.sendingPrompts.get(key) ?? 1;
 				if (count === 1) this.sendingPrompts.delete(key);
 				else this.sendingPrompts.set(key, count - 1);
-				if (this.reloadQueue.active) this.scheduleAgents();
 			}
 		} catch (error) {
 			if (!id) throw error;
@@ -2342,9 +2241,6 @@ export class Hub {
 			case "terminalKey":
 			case "terminalText":
 				this.handleTerminal(browser, message);
-				return;
-			case "reloadAgents":
-				this.handleReloadRequest(browser, message);
 				return;
 			case "layoutEdit":
 				await this.handleLayoutEdit(browser, message);

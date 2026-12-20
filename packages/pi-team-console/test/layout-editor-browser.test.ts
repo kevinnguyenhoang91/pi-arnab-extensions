@@ -8,8 +8,6 @@ import { createAgentActions } from "../web/agent-actions.js";
 import { createLayoutEditor } from "../web/layout-editor.js";
 // @ts-expect-error The browser modules are plain JavaScript without type declarations.
 import { layoutLabel, newLayoutGroup, placeLayoutAgent, projectLayoutDraft, reorderLayoutGroup, setLayoutLead } from "../web/layout-draft.js";
-// @ts-expect-error The browser modules are plain JavaScript without type declarations.
-import { createReloadAgents } from "../web/reload-agents.js";
 
 const page = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
 type Agent = { id: string; label: string; teams: string[] };
@@ -99,8 +97,8 @@ function setup(t: TestContext) {
 		assert.ok(node, `page lacks #${id}`);
 		return node;
 	};
-	el("reload-actions").append(el("reload-toggle"), el("reload-menu"));
-	el("reload-menu").append(el("reload-open"), el("layout-edit-open"));
+	el("agent-actions").append(el("agent-actions-toggle"), el("agent-actions-menu"));
+	el("agent-actions-menu").append(el("layout-edit-open"));
 	const doc = Object.assign(new EventTarget(), { getElementById: el, createElement: (tag: string) => new Element(tag) });
 	Object.defineProperty(doc, "activeElement", { get: () => activeElement });
 	Object.defineProperty(globalThis, "document", { configurable: true, value: doc });
@@ -111,11 +109,9 @@ function setup(t: TestContext) {
 	const send = (msg: object) => connected && (sent.push(structuredClone(msg)), true);
 	const toast = (message: string) => toasts.push(message);
 	const actions = createAgentActions();
-	const reload = createReloadAgents(send, toast, actions);
 	const editor = createLayoutEditor(send, toast, actions);
 	t.after(() => {
 		editor.reset();
-		reload.reset();
 		Reflect.deleteProperty(globalThis, "document");
 		Reflect.deleteProperty(globalThis, "getComputedStyle");
 	});
@@ -137,36 +133,29 @@ function setup(t: TestContext) {
 	};
 	const labeled = (label: string) => find((node) => node.attributes.get("aria-label") === label);
 	const receive = (message: { enabled?: boolean; draft?: ReturnType<typeof makeDraft>; error?: string; saved?: true } = {}) => editor.receive({ type: "layoutEdit", enabled: true, ...message });
-	const open = () => { click("reload-toggle"); click("layout-edit-open"); };
-	return { el, find, labeled, click, key, trigger, open, receive, reload, sent, toasts, focused: () => activeElement,
+	const open = () => { click("agent-actions-toggle"); click("layout-edit-open"); };
+	return { el, find, labeled, click, key, trigger, open, receive, sent, toasts, focused: () => activeElement,
 		disconnected: () => { editor.disconnected(); }, reset: () => { editor.reset(); }, socket: (open: boolean) => { connected = open; } };
 }
 
-test("Agents menu remains independent per capability and wraps keyboard focus through available items", (t) => {
+test("Agents menu appears with the layout capability and keeps keyboard focus on its item", (t) => {
 	const ui = setup(t);
 	const focusId = () => ui.focused()?.id;
-	assert.equal(ui.el("reload-actions").hidden, true);
+	assert.equal(ui.el("agent-actions").hidden, true);
 	ui.receive();
-	assert.equal(ui.el("reload-actions").hidden, false);
-	ui.key("reload-toggle", "ArrowDown");
-	assert.equal(focusId(), "layout-edit-open");
-	ui.reload.receive({ enabled: true });
-	ui.key("layout-edit-open", "Home");
-	assert.equal(focusId(), "reload-open");
-	ui.key("reload-open", "ArrowUp");
+	assert.equal(ui.el("agent-actions").hidden, false);
+	ui.key("agent-actions-toggle", "ArrowDown");
 	assert.equal(focusId(), "layout-edit-open");
 	ui.key("layout-edit-open", "ArrowDown");
-	assert.equal(focusId(), "reload-open");
-	ui.key("reload-open", "End");
 	assert.equal(focusId(), "layout-edit-open");
+	ui.key("layout-edit-open", "Escape");
+	assert.equal(focusId(), "agent-actions-toggle");
+	ui.key("agent-actions-toggle", "ArrowUp");
+	assert.equal(focusId(), "layout-edit-open");
+	ui.key("layout-edit-open", "Tab");
+	assert.equal(ui.el("agent-actions-menu").hidden, true);
 	ui.receive({ enabled: false });
-	assert.equal(focusId(), "reload-open");
-	ui.key("reload-open", "Escape");
-	assert.equal(focusId(), "reload-toggle");
-	ui.key("reload-toggle", "ArrowUp");
-	assert.equal(focusId(), "reload-open");
-	ui.key("reload-open", "Tab");
-	assert.equal(ui.el("reload-menu").hidden, true);
+	assert.equal(ui.el("agent-actions").hidden, true);
 	assert.deepEqual(ui.sent, []);
 });
 
@@ -214,7 +203,7 @@ test("draft controls support adding, renaming, reordering, moving and leading wi
 	ui.receive({ saved: true });
 	assert.equal(ui.el("layout-edit-dialog").open, false);
 	assert.equal(ui.el("layout-edit-preview").children.length, 0);
-	assert.equal(ui.focused()?.id, "reload-toggle");
+	assert.equal(ui.focused()?.id, "agent-actions-toggle");
 });
 
 test("drop only edits the draft; clearing explicit placement reflects the actual matching team rule", (t) => {
@@ -272,5 +261,5 @@ test("abandoned opens, disconnection, permission loss and sign-out cannot replay
 	ui.reset();
 	assert.equal(ui.el("layout-edit-dialog").open, false);
 	assert.equal(ui.el("layout-edit-preview").children.length, 0);
-	assert.equal(ui.el("reload-actions").hidden, true);
+	assert.equal(ui.el("agent-actions").hidden, true);
 });

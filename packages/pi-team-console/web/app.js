@@ -15,7 +15,6 @@ import { initRunning, renderRunlist, KINDS, countText, titleFor, waitingText, in
 import { subagentCountText } from "./subagent-models.js";
 import { createSessionControls } from "./session-controls.js";
 import { createAgentActions } from "./agent-actions.js";
-import { createReloadAgents } from "./reload-agents.js";
 import { createLayoutEditor } from "./layout-editor.js";
 import { createTerminal } from "./terminal.js";
 import { appUrl, websocketUrl } from "./paths.js";
@@ -23,7 +22,6 @@ import { appUrl, websocketUrl } from "./paths.js";
 const $ = (id) => document.getElementById(id);
 const sessionControls = createSessionControls((key) => requestAgent(key, "start"));
 const agentActions = createAgentActions();
-const reloadAgents = createReloadAgents(send, toast, agentActions);
 const layoutEditor = createLayoutEditor(send, toast, agentActions);
 const terminal = createTerminal(send);
 let modelSocketReady = false;
@@ -81,7 +79,7 @@ function renderStatus() {
 	const pills = [];
 	const context = [];
 	if (a) {
-		if (a.waitingForInput) pills.push(`<span class="pill waiting" title="Respond in the Pi session">◌ ${esc(inputWaitText(a))}</span>`);
+		if (a.waitingForInput) pills.push(`<span class="pill waiting" title="Answer the tool approval or plan review in the omp session">◌ ${esc(inputWaitText(a))}</span>`);
 		else if (a.state === "busy") pills.push(`<span class="pill busy">● Working${a.activity ? ` · ${esc(a.activity)}` : ""}</span>`);
 		else if (a.state === "waiting") pills.push(runPill(a, "subagents", "waiting", `◌ ${waitingText(a).replace(/^waiting/, "Waiting")}`));
 		else if (a.state === "idle") pills.push(`<span class="pill idle">● Idle${a.idleSince ? ` · ${esc(dur(a.idleSince))}` : ""}</span>`);
@@ -202,9 +200,6 @@ function handle(m) {
 			break;
 		case "sessionControlResult":
 			sessionControls.receive(m);
-			break;
-		case "reloadAgents":
-			reloadAgents.receive(m);
 			break;
 		case "layoutEdit":
 			layoutEditor.receive(m);
@@ -345,7 +340,6 @@ function connect() {
 		terminal.sync(null, null);
 		renderTabs();
 		resetSessionControls();
-		reloadAgents.disconnected();
 		layoutEditor.disconnected();
 		renderStatus();
 		$("banner").hidden = false;
@@ -436,7 +430,6 @@ function showLogin() {
 	setSocket(null);
 	modelSocketReady = false;
 	resetSessionControls();
-	reloadAgents.reset();
 	layoutEditor.reset();
 	modelPicker.reset();
 	Object.assign(store, { agents: [], teams: [], teamLayout: undefined, messages: [], marks: [], loaded: false, openedKey: null });
@@ -478,7 +471,6 @@ async function logout() {
 	terminal.sync(null, null);
 	renderTabs();
 	resetSessionControls();
-	reloadAgents.reset();
 	layoutEditor.reset();
 	renderStatus();
 	await pushOffForSignOut();

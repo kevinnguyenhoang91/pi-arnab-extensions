@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { renderCallText, renderResultText } from "../src/bridge/render.ts";
+import { renderCallText, renderResultText, textRows, wrapRows } from "../src/bridge/render.ts";
 import type { Style } from "../src/bridge/render.ts";
 
 const plain: Style = { fg: (_color, value) => value, bold: (value) => value };
@@ -25,16 +25,16 @@ test("a review result shows the card text in full when short, and collapses only
 	const ok = { details: { ok: true } };
 	const lines = Array.from({ length: 15 }, (_, i) => `line ${i + 1}`).join("\n");
 	const args = { title: "Q", details: lines, to: ["arnab"] };
-	const collapsed = renderResultText("web_request_review", args, ok, { ...options, expandHint: "ctrl+o to expand" }, plain).split("\n");
+	const collapsed = renderResultText("web_request_review", args, ok, options, plain).split("\n");
 	assert.equal(collapsed[0], "✓ posted to the web UI; the answer will arrive as a [Re: …] message @arnab");
-	assert.deepEqual(collapsed.slice(1), [...Array.from({ length: 12 }, (_, i) => `  line ${i + 1}`), "  … 3 more lines (ctrl+o to expand)"]);
+	assert.deepEqual(collapsed.slice(1), [...Array.from({ length: 12 }, (_, i) => `  line ${i + 1}`), "  … 3 more lines (expand the tool output to see all)"]);
 	const expanded = renderResultText("web_request_review", args, ok, { ...options, expanded: true }, plain).split("\n");
 	assert.equal(expanded.length, 1 + 15);
 	assert.equal(expanded.at(-1), "  line 15");
 	// A highlight has its own wording, and no details means just the outcome.
 	assert.equal(renderResultText("web_highlight", { title: "t" }, ok, options, plain), "✓ highlighted in the web UI");
 
-	// A long line is never cut mid-sentence: the terminal wraps it.
+	// A long line is never cut mid-sentence: the rows wrap it.
 	const sentence = "`web_request_review`, `web_highlight`, `web_list_users` and `web_send_image` now show a one-line call (title and addressees) and a result with the first lines of the card text, expandable. Rejections show in the error colour. Not pushed yet.";
 	const short = renderResultText("web_highlight", { title: "t", details: sentence }, ok, options, plain);
 	assert.ok(short.includes(sentence), short);
@@ -42,9 +42,9 @@ test("a review result shows the card text in full when short, and collapses only
 
 	// Very long text collapses by size, leaving at least the first line, and expands in full.
 	const huge = Array.from({ length: 5 }, (_, i) => `${i}${"w".repeat(600)}`).join("\n");
-	const cut = renderResultText("web_highlight", { title: "t", details: huge }, ok, { ...options, expandHint: "key" }, plain).split("\n");
+	const cut = renderResultText("web_highlight", { title: "t", details: huge }, ok, options, plain).split("\n");
 	assert.equal(cut.length, 1 + 2 + 1, "two 600-character paragraphs, then the expand line");
-	assert.equal(cut.at(-1), "  … 3 more lines (key)");
+	assert.equal(cut.at(-1), "  … 3 more lines (expand the tool output to see all)");
 	assert.ok(renderResultText("web_highlight", { title: "t", details: huge }, ok, { ...options, expanded: true }, plain).includes(`4${"w".repeat(600)}`));
 });
 
@@ -61,4 +61,14 @@ test("list-users and image results are one-line summaries", () => {
 	assert.equal(renderResultText("web_list_users", {}, users, options, plain), "✓ 2 users arnab (Arnab), johnny (Johnny)");
 	assert.equal(renderResultText("web_list_users", {}, { details: { ok: true, users: [{ id: "a", displayName: "A" }] } }, options, plain), "✓ 1 user a (A)");
 	assert.equal(renderResultText("web_send_image", {}, { details: { ok: true } }, options, plain), "✓ image sent");
+});
+
+test("rows wrap long lines at the drawn width instead of losing their end, carrying styles across a break", () => {
+	assert.deepEqual(wrapRows("abcdefgh\nij", 3), ["abc", "def", "gh", "ij"]);
+	assert.deepEqual(wrapRows("\x1b[31mabcd\x1b[0m", 2), ["\x1b[31mab\x1b[0m", "\x1b[31mcd\x1b[0m"]);
+	assert.deepEqual(wrapRows("日本語", 4), ["日本", "語"], "wide characters take two cells");
+	const card = renderResultText("web_highlight", { title: "t", details: "x".repeat(50) }, { details: { ok: true } }, options, plain);
+	const rows = textRows(card).render(20);
+	assert.ok(rows.every((row) => row.length <= 20));
+	assert.equal(rows.join("").replaceAll(" ", "").includes("x".repeat(50)), true);
 });

@@ -33,7 +33,7 @@ export function contextLines(agent) {
 		lines.push({ sub: `${fmtCount(Math.max(0, window - tokens))} tokens left` });
 	} else if (typeof window === "number") {
 		lines.push({ main: `Unknown of ${fmtCount(window)} tokens` });
-		lines.push({ sub: "Pi does not know until the next response (this is normal right after a compaction)." });
+		lines.push({ sub: "OMP does not know until the next response (this is normal right after a compaction)." });
 	} else if (typeof agent.contextPercent === "number") {
 		lines.push({ main: `${Math.round(agent.contextPercent)}% of the context window` });
 	}
@@ -51,6 +51,6 @@ export function contextLines(agent) {
 		lines.push({ sub: "No compaction limit. Set one with /compact-at 250k." });
 	}
 	if (agent.model) lines.push({ sub: `Model: ${agent.model}` });
-	lines.push({ sub: "An estimate by Pi, so it can differ a little from the provider's own count." });
+	lines.push({ sub: "An estimate by OMP, so it can differ a little from the provider's own count." });
 	return lines;
 }

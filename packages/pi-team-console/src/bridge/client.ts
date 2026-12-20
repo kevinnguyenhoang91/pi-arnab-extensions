@@ -1,7 +1,7 @@
 import { WebSocket } from "ws";
 
 import { PROTOCOL_VERSION } from "../protocol.ts";
-import type { AgentStatus, BridgeToHub, HubToBridge, ModelRequest, PromptFromWeb, ReloadAgent } from "../protocol.ts";
+import type { AgentStatus, BridgeToHub, HubToBridge, ModelRequest, PromptFromWeb } from "../protocol.ts";
 import type { TmuxHint } from "../tmux.ts";
 
 type Reply = Extract<HubToBridge, { type: "flagResult" | "usersResult" }>;
@@ -23,14 +23,13 @@ export interface BridgeClientOptions {
 	onPrompt: (prompt: PromptFromWeb) => void;
 	onModelRequest?: (request: ModelRequest) => void;
 	onSessionClose?: (requestId: string, expiresAt: number, current: () => boolean) => void;
-	onReloadAgent?: (request: ReloadAgent, current: () => boolean) => void;
 	onConnectionChange?: (connected: boolean) => void;
 	onHubError?: (message: string) => void;
 	reconnectBaseMs?: number;
 }
 
 /**
- * Connection from one Pi session to the hub. It reconnects quietly with backoff,
+ * Connection from one omp session to the hub. It reconnects quietly with backoff,
  * sends a full status snapshot after each connect, and keeps a small bounded
  * outbox so messages produced while the hub is down are delivered afterwards.
  */
@@ -84,7 +83,7 @@ export class BridgeClient {
 			this.ws.send(JSON.stringify(message));
 			return;
 		}
-		if (message.type === "status" || message.type === "hello" || message.type === "modelCatalogResult" || message.type === "modelApplyResult" || message.type === "sessionCloseResult" || message.type === "reloadAgentResult") return;
+		if (message.type === "status" || message.type === "hello" || message.type === "modelCatalogResult" || message.type === "modelApplyResult" || message.type === "sessionCloseResult") return;
 		this.outbox.push(message);
 		if (this.outbox.length > MAX_OUTBOX) this.outbox.shift();
 	}
@@ -166,8 +165,6 @@ export class BridgeClient {
 				this.options.onModelRequest?.(message);
 			} else if (message.type === "sessionClose") {
 				this.options.onSessionClose?.(message.requestId, message.expiresAt, () => this.ws === ws && this.ready && ws.readyState === WebSocket.OPEN);
-			} else if (message.type === "reloadAgent") {
-				this.options.onReloadAgent?.(message, () => this.ws === ws && this.ready && ws.readyState === WebSocket.OPEN);
 			} else if (message.type === "flagResult" || message.type === "usersResult") {
 				const entry = this.pending.get(message.requestId);
 				if (entry) {

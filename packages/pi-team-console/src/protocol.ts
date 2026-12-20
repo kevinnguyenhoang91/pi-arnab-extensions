@@ -273,12 +273,8 @@ export interface AgentStatus {
 	modelSwitchPolicy?: true;
 	/** This root interactive bridge supports a graceful shutdown request. */
 	sessionClose?: boolean;
-	/** Present on bridges that can safely handle a structured maintenance reload. */
-	reloadReady?: boolean;
-	/** Null clears the reason when the bridge next reports ready. */
-	reloadBlocker?: ReloadBlocker | null;
 	busy?: boolean;
-	/** Pi is blocked on an extension UI prompt. Sent as false to clear merged status. */
+	/** omp is blocked on a tool approval or the plan review. Sent as false to clear merged status. */
 	waitingForInput?: boolean;
 	/** Short description of current work, e.g. the running tool. */
 	activity?: string | null;
@@ -309,7 +305,7 @@ export interface AgentStatus {
 }
 
 export interface AgentSummary {
-	/** Pi session id: stable across /reload and resume. */
+	/** omp session id: stable across restarts and resume. */
 	key: string;
 	/** Original registered name (always shown). */
 	name: string;
@@ -387,21 +383,9 @@ export type SessionCloseReply = {
 	requestId: string;
 } & ({ ok: true } | { ok: false; reason: "busy" | "registered" | "unavailable" });
 
-const reloadBlockers = ["turn", "prompt", "compaction", "subagents", "queued-messages", "draft", "session-change", "model-change", "another-reload", "idle-check"] as const;
-export type ReloadBlocker = typeof reloadBlockers[number];
-const reloadBlockerSet: ReadonlySet<unknown> = new Set(reloadBlockers);
-export function isReloadBlocker(value: unknown): value is ReloadBlocker {
-	return reloadBlockerSet.has(value);
-}
-
-export type ReloadWaitReason = ReloadBlocker | "batch-order";
-export type ReloadAgent = { type: "reloadAgent"; requestId: string; expiresAt: number };
-export type ReloadAgentReply = { type: "reloadAgentResult"; requestId: string; status: "busy" | "unavailable" | "reloaded"; blocker?: ReloadBlocker };
-
 export type BridgeToHub =
 	| ModelReply
 	| SessionCloseReply
-	| ReloadAgentReply
 	| {
 			type: "hello";
 			protocol: number;
@@ -446,7 +430,6 @@ export interface PromptFromWeb {
 
 export type HubToBridge =
 	| ModelRequest
-	| ReloadAgent
 	| { type: "sessionClose"; requestId: string; expiresAt: number }
 	| PromptFromWeb
 	| { type: "welcome"; protocol: number; capabilities?: { mermaid?: true } }
@@ -524,35 +507,9 @@ export type LayoutEditRequest = { type: "layoutEdit" } & (
 	| { action: "save"; revision: string; groups: LayoutEditGroup[] }
 );
 
-export interface ReloadBatchStatus {
-	id: string;
-	expiresAt: number;
-	waiting: number;
-	reloading: number;
-	reloaded: number;
-	skipped: number;
-	unconfirmed: number;
-	finished: boolean;
-}
-
-export type ReloadAgentsUpdate = {
-	type: "reloadAgents";
-	enabled: boolean;
-	preview?: { id: string; total: number; busy: number; expiresAt: number };
-	batch?: ReloadBatchStatus;
-	waitingAgents?: { label: string; reason: ReloadWaitReason }[];
-	error?: string;
-};
-
-export type ReloadAgentsRequest = { type: "reloadAgents" } & (
-	| { action: "preview" }
-	| { action: "confirm" | "cancel"; id: string }
-);
-
 export type HubToBrowser =
 	| TerminalUpdate
 	| LayoutEditUpdate
-	| ReloadAgentsUpdate
 	| (ModelReply & { agentKey: string })
 	| { type: "modelFavorites"; favorites: ModelPreset[] }
 	| { type: "modelSwitchPolicy"; revision?: string }
@@ -585,7 +542,6 @@ export type HubToBrowser =
 export type BrowserToHub =
 	| TerminalRequest
 	| LayoutEditRequest
-	| ReloadAgentsRequest
 	| (ModelRequest & { agentKey: string })
 	| { type: "startSession"; requestId: string; profileId: string }
 	| { type: "closeSession"; requestId: string; agentKey: string }

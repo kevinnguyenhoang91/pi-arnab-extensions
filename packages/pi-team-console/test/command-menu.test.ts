@@ -8,7 +8,7 @@ const names = (items: Array<{ name: string }>) => items.map((c) => c.name);
 
 test("slash commands are matched by prefix", () => {
 	assert.deepEqual(names(matchCommands("mo", {})), ["/model"]);
-	assert.deepEqual(names(matchCommands("", {})).slice(0, 3), ["/model", "/thinking", "/reload"]);
+	assert.deepEqual(names(matchCommands("", {})).slice(0, 3), ["/model", "/thinking", "/compact"]);
 	assert.deepEqual(names(matchCommands("zzz", {})), []);
 });
 

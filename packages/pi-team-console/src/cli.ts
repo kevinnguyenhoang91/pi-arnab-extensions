@@ -21,7 +21,7 @@ export interface CliIo {
 	env: NodeJS.ProcessEnv;
 }
 
-const USAGE = `pi-team-console: the team console for Pi agents (a password-protected web UI)
+const USAGE = `pi-team-console: the team console for OMP agents (a password-protected web UI)
 
 Usage:
   pi-team-console init [--user <id>] [--name <display name>]   create a starter config with a first user
@@ -33,7 +33,7 @@ Options for init and add-user:
   --password-stdin    read the password from stdin instead of prompting
 
 Config:  ${"$"}PI_TEAM_CONSOLE_DIR/config.json (default ~/.pi/agent/pi-team-console/config.json), hand-edited, mode 0600.
-Pi sessions on this machine connect automatically once this config exists; /web stop and /web start toggle one session.
+omp sessions with the bridge loaded connect automatically once this config exists; /web stop and /web start toggle one session.
 `;
 
 interface Parsed {

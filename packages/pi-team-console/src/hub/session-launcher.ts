@@ -12,10 +12,10 @@ const run = promisify(execFile);
 const bridge = fileURLToPath(new URL("../bridge/index.ts", import.meta.url));
 const COMMAND_OPTIONS = { timeout: 5000, maxBuffer: 16_384 };
 // The pane must not expose arbitrary hub-service variables (credentials,
-// Node hooks, etc.) to a conversational Pi. Pi loads its own settings/auth.
+// Node hooks, etc.) to a conversational omp. omp loads its own settings/auth.
 const LAUNCH_ENV = ["HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "LC_ALL", "LC_CTYPE",
 	"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
-	"PI_CODING_AGENT_DIR", "PI_TEAM_DIR", "PI_OFFLINE"] as const;
+	"PI_CODING_AGENT_DIR", "PI_TEAM_DIR"] as const;
 
 /** Errors here must be safe to send to a web client (no argv, paths or diagnostics). */
 export class SessionLaunchError extends Error {}
@@ -33,8 +33,9 @@ function safeTmuxPath(path: string): boolean {
 	return isAbsolute(path) && !/[\x00-\x1f\x7f;#]/.test(path);
 }
 
-async function locatePi(explicit: string | undefined, home: string, path: readonly string[]): Promise<string | undefined> {
-	const candidates = explicit ? [explicit] : [...path.map((dir) => join(dir, "pi")), join(home, ".local", "bin", "pi")];
+/** The `omp` executable: the configured path, else the first on the service PATH, ~/.bun/bin or ~/.local/bin. */
+async function locateOmp(explicit: string | undefined, home: string, path: readonly string[]): Promise<string | undefined> {
+	const candidates = explicit ? [explicit] : [...path.map((dir) => join(dir, "omp")), join(home, ".bun", "bin", "omp"), join(home, ".local", "bin", "omp")];
 	for (const file of candidates) {
 		if (!safeTmuxPath(file)) continue;
 		try {
@@ -96,16 +97,16 @@ export async function launchSession({ paths, settings, profile, key, authorized 
 	const socket = join(paths.state, "sessions.tmux");
 	const tmux = ["-S", socket, "-f", "/dev/null"];
 	const servicePath = (process.env.PATH ?? "").split(delimiter).filter(safeTmuxPath);
-	const piPath = await locatePi(settings.piPath, home, servicePath);
-	if (!piPath) throw new SessionLaunchError("Pi was not found. Install Pi for the hub account or set sessionControls.piPath.");
+	const ompPath = await locateOmp(settings.piPath, home, servicePath);
+	if (!ompPath) throw new SessionLaunchError("omp was not found. Install omp for the hub account or set sessionControls.piPath to the omp executable.");
 	const env: NodeJS.ProcessEnv = {};
 	for (const name of LAUNCH_ENV) if (process.env[name] !== undefined) env[name] = process.env[name];
-	// Ensure a Pi launcher with an env shebang can use the same Node as
-	// the hub, including when a user service uses an absolute ExecStart.
+	// Keep the hub's Node on the pane's PATH, including when a user service
+	// uses an absolute ExecStart, for anything the session runs with node.
 	env.PATH = [...new Set([dirname(process.execPath), ...servicePath].filter(safeTmuxPath))].join(delimiter);
 	const paneEnv = [`PATH=${env.PATH}`, `PI_TEAM_CONSOLE_DIR=${paths.dir}`, "PI_TEAM_CONSOLE=on", "PI_TEAM_AGENT=",
 		`PI_TEAM_CONSOLE_SCRATCH_ID=${fixedCwd === undefined ? key : ""}`];
-	for (const name of ["PI_CODING_AGENT_DIR", "PI_TEAM_DIR", "PI_OFFLINE"] as const) {
+	for (const name of ["PI_CODING_AGENT_DIR", "PI_TEAM_DIR"] as const) {
 		const value = env[name] ?? "";
 		if (/[\x00-\x1f\x7f;#]/.test(value)) throw new SessionLaunchError("The session launcher environment is invalid.");
 		paneEnv.push(`${name}=${value}`);
@@ -145,8 +146,8 @@ export async function launchSession({ paths, settings, profile, key, authorized 
 	const cwd = fixedCwd ?? await createScratch(root, key, authorized);
 	const args = [...tmux, "new-session", "-d", "-E", "-s", `pi-${key}`, "-c", cwd,
 		...paneEnv.flatMap((item) => ["-e", item]),
-		// With multiple command arguments tmux execs Pi directly, not through a shell.
-		piPath, "--session-id", key, "-e", bridge];
+		// With multiple command arguments tmux execs omp directly, not through a shell.
+		ompPath, "--session-id", key, "-e", bridge];
 	if (!authorized()) throw new SessionLaunchError("Permission to start sessions changed.");
 	try {
 		if (process.env.INVOCATION_ID) {
@@ -157,6 +158,6 @@ export async function launchSession({ paths, settings, profile, key, authorized 
 			await run(tmuxPath, args, { ...COMMAND_OPTIONS, env });
 		}
 	} catch {
-		throw new SessionLaunchError("Pi could not be launched. Check the host launcher before retrying.");
+		throw new SessionLaunchError("omp could not be launched. Check the host launcher before retrying.");
 	}
 }

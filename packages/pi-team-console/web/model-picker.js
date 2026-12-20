@@ -104,7 +104,7 @@ export function createModelPicker(send, onCurrent, toast) {
 		button.title = ref;
 		button.append(title);
 		if (preset || (model.name && model.id !== name)) {
-			const detail = preset ? `${model ? `${model.provider} · ` : ""}${preset.thinking ?? "Pi behavior"}` : model.id;
+			const detail = preset ? `${model ? `${model.provider} · ` : ""}${preset.thinking ?? "OMP default"}` : model.id;
 			button.append(element("span", "mp-row-detail", detail));
 		}
 		if (reason) button.append(element("span", "mp-row-detail", reason));
@@ -120,7 +120,7 @@ export function createModelPicker(send, onCurrent, toast) {
 			remove = element("button", "mp-icon mp-remove", "×");
 			remove.tabIndex = -1;
 			remove.title = "Remove favorite";
-			remove.setAttribute("aria-label", `Remove favorite ${ref} · ${preset.thinking ?? "Pi behavior"}`);
+			remove.setAttribute("aria-label", `Remove favorite ${ref} · ${preset.thinking ?? "OMP default"}`);
 			remove.addEventListener("click", () => state.favorite(preset, false));
 			wrapper.append(remove);
 		}
@@ -143,7 +143,7 @@ export function createModelPicker(send, onCurrent, toast) {
 		const favorites = listGroup("Favorites");
 		for (const preset of state.favorites) {
 			const model = catalog?.get(preset.ref);
-			if (matchesModel(query, preset.ref, preset.thinking ?? "Pi behavior", model?.name, model?.id)) addRow(favorites, model, preset);
+			if (matchesModel(query, preset.ref, preset.thinking ?? "OMP default", model?.name, model?.id)) addRow(favorites, model, preset);
 		}
 		if (rows.length) content.append(favorites);
 		const groups = new Map();
@@ -218,7 +218,7 @@ export function createModelPicker(send, onCurrent, toast) {
 		choice.title = draft?.ref ?? "";
 		if (renderedLevels[0] !== levels || renderedLevels[1] !== levelUnavailable) {
 			renderedLevels = [levels, levelUnavailable];
-			const options = [element("option", "", "Pi behavior")];
+			const options = [element("option", "", "OMP default")];
 			options[0].value = "";
 			for (const level of levels) {
 				const option = element("option", "", level);
