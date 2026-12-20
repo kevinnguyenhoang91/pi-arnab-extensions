@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run one Pi session while holding its identity lock for the process lifetime.
-# Pi is taken from PATH (override with PI_BIN); locks live under
+# Run one OMP session while holding its identity lock for the process lifetime.
+# omp is taken from PATH (override with PI_BIN); locks live under
 # ${XDG_STATE_HOME:-$HOME/.local/state}/team-agents (override TEAM_AGENT_RUN_DIR).
 set -euo pipefail
 
@@ -17,7 +17,7 @@ if [[ $# -eq 4 ]]; then
     bootstrap="$4"
 fi
 if [[ ! "$session_id" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then
-    echo "Invalid Pi session ID" >&2
+    echo "Invalid session ID" >&2
     exit 2
 fi
 
@@ -27,24 +27,27 @@ lock="$run_dir/pi-session-${session_id}.lock"
 
 exec 9>"$lock"
 if ! flock -n 9; then
-    echo "Pi session is already running: $session_id" >&2
+    echo "Session is already running: $session_id" >&2
     exit 75
 fi
 
 cd "$cwd"
-pi_bin="${PI_BIN:-pi}"
+omp_bin="${PI_BIN:-omp}"
 
-# Keep FD 9 open across exec so the lock remains held until Pi exits.
+# Keep FD 9 open across exec so the lock remains held until omp exits.
+# --resume fails instead of starting a new session when the ID is unknown.
 if [[ -z "$bootstrap" ]]; then
-    exec "$pi_bin" --session "$session_id"
+    exec "$omp_bin" --resume "$session_id"
 fi
 
 # First launch of a cloned agent: create the session with the chosen ID, model
 # and thinking level, and send the registration prompt. --session-id opens the
 # session if a previous first launch already created it.
 args=(--session-id "$session_id")
-[[ -s "$bootstrap/provider" ]] && args+=(--provider "$(<"$bootstrap/provider")")
-[[ -s "$bootstrap/model" ]] && args+=(--model "$(<"$bootstrap/model")")
+model=""
+[[ -s "$bootstrap/model" ]] && model="$(<"$bootstrap/model")"
+[[ -n "$model" && -s "$bootstrap/provider" ]] && model="$(<"$bootstrap/provider")/$model"
+[[ -n "$model" ]] && args+=(--model "$model")
 [[ -s "$bootstrap/thinking" ]] && args+=(--thinking "$(<"$bootstrap/thinking")")
 [[ -s "$bootstrap/prompt.txt" ]] && args+=(-- "$(<"$bootstrap/prompt.txt")")
-exec "$pi_bin" "${args[@]}"
+exec "$omp_bin" "${args[@]}"

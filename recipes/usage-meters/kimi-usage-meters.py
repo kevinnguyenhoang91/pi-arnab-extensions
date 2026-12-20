@@ -4,10 +4,10 @@
     kimi-usage-meters.py                  asks the Kimi usage API and prints meters JSON
     kimi-usage-meters.py --input FILE     reads the API's JSON answer from FILE (for testing)
 
-The API key is fetched from Pi at run time (`pi auth print-api-key --provider kimi-coding`), so it is
-never stored here and never printed. The endpoint is Kimi's, not a documented public API: if its shape
-changes, adjust `meters`. The meters JSON format is described in packages/pi-team-console/README.md
-("Server stats").
+The API key is read from OMP's credential store at run time (the `kimi-coding` entry of
+`omp auth export`), so it is never stored here and never printed. The endpoint is Kimi's, not a
+documented public API: if its shape changes, adjust `meters`. The meters JSON format is described in
+packages/pi-team-console/README.md ("Server stats").
 """
 
 import json
@@ -43,13 +43,21 @@ def meters(payload: dict, now: datetime) -> dict:
     return {"meters": found}
 
 
+def kimi_key(export: dict) -> str:
+    """The `kimi-coding` API key from `omp auth export` JSON."""
+    for entry in export.get("credentials", []):
+        credential = entry.get("credential") or {}
+        if entry.get("provider") == "kimi-coding" and credential.get("type") == "api_key" and credential.get("key"):
+            return credential["key"]
+    raise SystemExit("OMP has no kimi-coding API key (log in to the kimi-coding provider in omp)")
+
+
 def main(argv: list[str]) -> None:
     if len(argv) == 3 and argv[1] == "--input":
         payload = json.load(open(argv[2], encoding="utf-8"))
     elif len(argv) == 1:
-        key = subprocess.run(["pi", "auth", "print-api-key", "--provider", "kimi-coding"], capture_output=True, text=True, check=True, timeout=30).stdout.strip()
-        if not key:
-            raise SystemExit("Pi returned no Kimi API key")
+        export = subprocess.run(["omp", "auth", "export"], capture_output=True, text=True, check=True, timeout=30).stdout
+        key = kimi_key(json.loads(export))
         with urllib.request.urlopen(urllib.request.Request(URL, headers={"Authorization": f"Bearer {key}"}), timeout=30) as response:
             payload = json.load(response)
     else:

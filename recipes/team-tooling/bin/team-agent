@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Inspect or start registered Pi team agents without relying on tmux names.
+# Inspect or start registered OMP team agents without relying on tmux names.
 #
 # Configuration defaults to ${XDG_CONFIG_HOME:-$HOME/.config}/team-agents/team-agents.conf
 # (override with TEAM_AGENT_CONFIG). Locks and bootstrap state live under
@@ -26,7 +26,7 @@ Usage:
   team-agent require-running <agent>
   team-agent start <agent>
   team-agent start-all
-  team-agent stop <agent>      (graceful Pi exit only; pane and jobs are kept)
+  team-agent stop <agent>      (graceful omp exit only; pane and jobs are kept)
   team-agent clone <source> <target> [--model provider/id] [--thinking LEVEL]
                    [--worktree] [--dir PATH] [--no-start] [--dry-run]
   team-agent delete <agent>      (reversible; agent must be stopped)
@@ -120,7 +120,7 @@ agent_transport() {
     printf '%s\n' "$output"
 }
 
-# Gracefully end an agent's Pi session. Never signals a process, never kills the
+# Gracefully end an agent's omp session. Never signals a process, never kills the
 # pane, and never touches the agent's background jobs, services, session files,
 # registration, worktrees or branches. Fail-closed on any ambiguous state.
 stop_agent() {
@@ -167,9 +167,8 @@ stop_agent() {
         done
     }
 
-    # /quit first (lets Pi save and quit); then Ctrl+C / Ctrl+D, which is what
+    # /quit first (lets omp save and quit); then Ctrl+C / Ctrl+D, which is what
     # works when /quit is not enough. No SIGTERM/SIGKILL on any path.
-    # Note: /exit is not a Pi command; it is typed into the session as text.
     "${tmux[@]}" send-keys -t "$pane" '/quit' Enter
     if ! wait_for_stop "$exit_wait"; then
         "${tmux[@]}" send-keys -t "$pane" C-c
@@ -180,7 +179,7 @@ stop_agent() {
             return 4
         }
     fi
-    printf '%s|stopped|Pi exited; pane, session files and background jobs are untouched\n' "$AGENT_NAME"
+    printf '%s|stopped|omp exited; pane, session files and background jobs are untouched\n' "$AGENT_NAME"
 }
 
 start_agent() {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Clone, delete, undelete and purge Pi team agents (invoked through `team-agent`).
+"""Clone, delete, undelete and purge OMP team agents (invoked through `team-agent`).
 
-clone:    new directory + rewritten AGENTS.md + fresh Pi session on the source's
+clone:    new directory + rewritten AGENTS.md + fresh OMP session on the source's
           live model, with the source's registration duties carried over. No
           conversation context, processes or task state are copied. An optional
           plain `git worktree add` (--worktree) is created when the source
@@ -31,7 +31,7 @@ import uuid
 from collections.abc import Iterator
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$")
-_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "auto")
 _DELETED_MARKER = "#DELETED"
 _DELETED_SUFFIX = "-DELETED"
 _MODEL_CHANGE = re.compile(rb'"type"\s*:\s*"model_change"')
@@ -65,9 +65,17 @@ def run_dir() -> pathlib.Path:
 
 
 def sessions_dir() -> pathlib.Path:
-    return _env_path(
-        "TEAM_AGENT_SESSIONS_DIR", pathlib.Path.home() / ".pi/agent/sessions"
-    )
+    """OMP's session root: PI_CODING_AGENT_DIR/sessions, $XDG_DATA_HOME/omp/sessions
+    once OMP uses XDG directories, else ~/.omp/agent/sessions."""
+    agent_dir = os.environ.get("PI_CODING_AGENT_DIR")
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    if agent_dir:
+        default = pathlib.Path(agent_dir) / "sessions"
+    elif xdg_data and (pathlib.Path(xdg_data) / "omp").is_dir():
+        default = pathlib.Path(xdg_data) / "omp" / "sessions"
+    else:
+        default = pathlib.Path.home() / ".omp" / "agent" / "sessions"
+    return _env_path("TEAM_AGENT_SESSIONS_DIR", default)
 
 
 def bootstrap_root() -> pathlib.Path:
@@ -278,8 +286,10 @@ def _reverse_lines(path: pathlib.Path, block: int = 1 << 20) -> Iterator[bytes]:
 def live_model_settings(session_id: str) -> ModelSettings:
     """Newest model and thinking level persisted in the session file.
 
-    Pi appends a `model_change` / `thinking_level_change` entry whenever either
+    OMP appends a `model_change` / `thinking_level_change` entry whenever either
     is changed, so the newest entry of each type is what a resumed session uses.
+    Only the default model role counts (`role` absent or "default"); other roles,
+    such as the ephemeral retry "fallback", are not restored on resume.
     """
     provider = model_id = thinking = None
     for raw in _reverse_lines(find_session_file(session_id)):
@@ -291,10 +301,19 @@ def live_model_settings(session_id: str) -> ModelSettings:
             entry = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        if wants_model and entry.get("type") == "model_change":
-            provider, model_id = entry.get("provider"), entry.get("modelId")
+        if (
+            wants_model
+            and entry.get("type") == "model_change"
+            and entry.get("role") in (None, "default")
+            and isinstance(entry.get("model"), str)
+        ):
+            provider, _, model_id = entry["model"].partition("/")
+            if not model_id:
+                provider, model_id = None, provider
         elif wants_thinking and entry.get("type") == "thinking_level_change":
-            thinking = entry.get("thinkingLevel")
+            # `configured` keeps the selector the user chose (e.g. "auto"); a
+            # null level means thinking is off.
+            thinking = entry.get("configured") or entry.get("thinkingLevel") or "off"
         if model_id is not None and thinking is not None:
             break
     return ModelSettings(provider, model_id, thinking)
@@ -487,7 +506,7 @@ def clone(args: argparse.Namespace) -> int:
         model_text = (
             f"{settings.provider}/{settings.model_id}:{settings.thinking}"
             if settings.model_id
-            else "(Pi default; source model not found)"
+            else "(OMP default; source model not found)"
         )
 
         plan = [
@@ -745,7 +764,7 @@ def delete(args: argparse.Namespace) -> int:
             (target / "AGENT-DELETED.txt").write_text(
                 f"Agent {name} was deleted on {_utc_now()}.\n"
                 f"Restore with: team-agent undelete {name}\n"
-                "Do not start Pi in this directory; its sessions are keyed by the original path.\n"
+                "Do not start omp in this directory; its sessions are keyed by the original path.\n"
             )
             record = DeletedRecord(_utc_now(), agent, tuple(locked_by_us))
             write_config(
@@ -761,7 +780,7 @@ def delete(args: argparse.Namespace) -> int:
             raise
     print(f"{name}: deleted (reversible). Directory is now {target}")
     print(f"locked git worktrees: {len(locked_by_us)}")
-    print("left untouched: Pi sessions, team registration, remote branches")
+    print("left untouched: OMP sessions, team registration, remote branches")
     print(f"restore with: team-agent undelete {name}")
     return 0
 
@@ -852,8 +871,23 @@ def purge_root() -> pathlib.Path:
 
 
 def session_dir_for(cwd: pathlib.Path) -> pathlib.Path:
-    """Pi stores sessions under `--<path with / as ->--`."""
-    return sessions_dir() / f"--{str(cwd).strip('/').replace('/', '-')}--"
+    """OMP's session bucket for a cwd (see OMP's session-paths.ts).
+
+    The canonical path under the temp root is `-tmp-<relative>`, under home
+    `-<relative>`, anything else `--<absolute>--`; `/` and `:` become `-`.
+    """
+    canonical = os.path.realpath(cwd)
+    temp_root = os.path.realpath(
+        os.environ.get("TMPDIR") or os.environ.get("TMP") or os.environ.get("TEMP") or "/tmp"
+    )
+    home = os.path.realpath(pathlib.Path.home())
+    for prefix, root in (("-tmp", temp_root), ("", home)):
+        relative = os.path.relpath(canonical, root)
+        if relative == ".":
+            return sessions_dir() / (prefix or "-")
+        if relative != ".." and not relative.startswith("../"):
+            return sessions_dir() / f"{prefix}-{re.sub(r'[/:]', '-', relative)}"
+    return sessions_dir() / f"--{re.sub(r'[/:]', '-', canonical.lstrip('/'))}--"
 
 
 def _repo_git(
@@ -1297,7 +1331,7 @@ def build_parser() -> argparse.ArgumentParser:
     purge_parser.add_argument(
         "--archive-sessions",
         action="store_true",
-        help="move Pi session files into the archive",
+        help="move the agent's OMP session files into the archive",
     )
     return parser
 

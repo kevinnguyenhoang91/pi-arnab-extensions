@@ -1,7 +1,7 @@
 # Recipes
 
-Short, agent-oriented guides and example code for running a team of Pi agents. Each recipe
-is self-contained in its own directory; none of it is loaded by Pi. Read the recipe's README,
+Short, agent-oriented guides and example code for running a team of OMP agents. Each recipe
+is self-contained in its own directory; none of it is loaded by OMP. Read the recipe's README,
 then the code.
 
 | Recipe | What it is for |

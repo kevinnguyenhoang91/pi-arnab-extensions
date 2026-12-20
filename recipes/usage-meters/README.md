@@ -7,7 +7,10 @@ stdlib-only scripts; use the one for the subscription you have.
 | Script | Reads | Needs |
 | --- | --- | --- |
 | `claude-usage-meters.py` | the text of Claude Code's `/usage` screen (`claude -p /usage`) | the `claude` CLI, logged in with your subscription |
-| `kimi-usage-meters.py` | Kimi's coding usage endpoint, with the key fetched from Pi at run time (`pi auth print-api-key --provider kimi-coding`) | Pi logged in to the `kimi-coding` provider |
+| `kimi-usage-meters.py` | Kimi's coding usage endpoint, with the key read from OMP at run time (the `kimi-coding` entry of `omp auth export`) | `omp` on `PATH`, logged in to the `kimi-coding` provider |
+
+The meters are a Team Console feature (its `serverStats` sources), not part of OMP. OMP's own
+status line has only built-in segments and cannot run an external command, so it cannot show them.
 
 Both print the Console's [server stats JSON](../../packages/pi-team-console/docs/configuration.md#server-stats-optional) and
 accept `--input FILE` to parse a saved answer instead of calling out. The weekly limit is
@@ -36,6 +39,7 @@ with `systemctl --user reload pi-team-console` or `kill -HUP`:
   its wording or JSON, the script fails and the chip keeps its last numbers, dimmed and
   marked stale; fix the parsing in the script.
 - **Other providers:** anything that can print the same JSON works; copy one of these.
-- **Safety:** nothing here stores or prints a key. The Claude script removes `ANTHROPIC_*`
-  variables so a stray API key is never used instead of your subscription login.
+- **Safety:** nothing here stores or prints a key. The Kimi script reads OMP's credential
+  export only in memory and keeps just the `kimi-coding` key. The Claude script removes
+  `ANTHROPIC_*` variables so a stray API key is never used instead of your subscription login.
 - **Test:** `python3 -m unittest recipes/usage-meters/test_usage_meters.py`

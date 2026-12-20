@@ -105,8 +105,8 @@ function defaultTmuxPane(transport) {
 }
 
 /** @param {ProcessInfo} processInfo */
-function isPiProcess(processInfo) {
-	return processInfo.comm === "pi" || processInfo.comm === "node";
+function isOmpProcess(processInfo) {
+	return processInfo.comm === "omp";
 }
 
 /**
@@ -133,7 +133,7 @@ function isDescendant(pid, ancestorPid, readProcess) {
 export function evaluateRegistration(registration, deps) {
 	const { pidExists, readProcess, tmuxPane } = deps;
 	if (!pidExists(registration.pid)) {
-		return { state: "stopped", reason: "registered Pi process is absent" };
+		return { state: "stopped", reason: "registered omp process is absent" };
 	}
 
 	let processInfo;
@@ -143,8 +143,8 @@ export function evaluateRegistration(registration, deps) {
 		return { state: "unknown", reason: `cannot inspect registered PID: ${errorMessage(error)}` };
 	}
 
-	if (!isPiProcess(processInfo)) {
-		return { state: "unknown", reason: "registered PID is not a Pi process" };
+	if (!isOmpProcess(processInfo)) {
+		return { state: "unknown", reason: "registered PID is not an omp process" };
 	}
 	if (normalizedPath(processInfo.cwd) !== normalizedPath(registration.cwd)) {
 		return { state: "unknown", reason: "registered PID has a different working directory" };
@@ -159,10 +159,10 @@ export function evaluateRegistration(registration, deps) {
 	}
 
 	if (registration.status !== "active") {
-		return { state: "unknown", reason: "inactive registration still has a live matching Pi process" };
+		return { state: "unknown", reason: "inactive registration still has a live matching omp process" };
 	}
 	if (registration.transport?.type === "none") {
-		return { state: "running", reason: "registered Pi process is live" };
+		return { state: "running", reason: "registered omp process is live" };
 	}
 	if (registration.transport?.type !== "tmux") {
 		return { state: "unknown", reason: "registration has an unsupported transport" };
@@ -184,7 +184,7 @@ export function evaluateRegistration(registration, deps) {
 	} catch (error) {
 		return { state: "unknown", reason: `cannot verify tmux process ancestry: ${errorMessage(error)}` };
 	}
-	return { state: "running", reason: "registered Pi process and tmux pane are live" };
+	return { state: "running", reason: "registered omp process and tmux pane are live" };
 }
 
 /**
@@ -206,7 +206,7 @@ export function assessSession(registrations, sessionId, cwd, deps) {
 	const running = evaluations.filter((evaluation) => evaluation.state === "running");
 	if (running.length > 1) return { state: "unknown", reason: "multiple live registrations match this session" };
 	if (running.length === 1) return running[0];
-	return { state: "stopped", reason: "no registered Pi process is running" };
+	return { state: "stopped", reason: "no registered omp process is running" };
 }
 
 export async function loadRegistrations() {

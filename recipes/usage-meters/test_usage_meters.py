@@ -145,10 +145,21 @@ class KimiTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             kimi.meters({"usages": {}}, NOW)
 
-    def test_the_key_is_never_part_of_the_output_or_the_source_defaults(self):
-        source = (HERE / "kimi-usage-meters.py").read_text()
-        self.assertIn("print-api-key", source)
-        self.assertNotIn("Bearer sk-", source)
+    def test_the_kimi_key_is_taken_from_the_omp_credential_export(self):
+        export = {
+            "version": 1,
+            "credentials": [
+                {"provider": "openrouter", "credential": {"type": "api_key", "key": "other"}},
+                {"provider": "kimi-coding", "credential": {"type": "api_key", "key": "kimi-secret"}},
+            ],
+        }
+        self.assertEqual(kimi.kimi_key(export), "kimi-secret")
+
+    def test_a_missing_kimi_key_fails_without_echoing_credentials(self):
+        export = {"credentials": [{"provider": "openrouter", "credential": {"type": "api_key", "key": "other-secret"}}]}
+        with self.assertRaises(SystemExit) as raised:
+            kimi.kimi_key(export)
+        self.assertNotIn("other-secret", str(raised.exception.code))
 
 
 if __name__ == "__main__":

@@ -2,9 +2,9 @@
 #
 # Install (per user):
 #   mkdir -p ~/.config/systemd/user
-#   cp pi-team-agents.service.example ~/.config/systemd/user/pi-team-agents.service
+#   cp omp-team-agents.service.example ~/.config/systemd/user/omp-team-agents.service
 #   systemctl --user daemon-reload
-#   systemctl --user enable pi-team-agents.service
+#   systemctl --user enable omp-team-agents.service
 # User services at boot also need:  loginctl enable-linger $USER
 #
 # Adjust TEAM_TOOLING_DIR to where this recipe's scripts live, and replace
@@ -12,7 +12,7 @@
 # TEAM_AGENT_CONFIG at your config and drive the list differently).
 
 [Unit]
-Description=Resume registered Pi team agents in tmux
+Description=Resume registered OMP team agents in tmux
 ConditionPathExists=%h/.config/team-agents/team-agents.conf
 
 [Service]
@@ -31,7 +31,7 @@ TimeoutStartSec=360
 KillMode=process
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=pi-team-agents
+SyslogIdentifier=omp-team-agents
 
 [Install]
 WantedBy=default.target

@@ -1,4 +1,4 @@
-"""Offline tests for team_agent_lifecycle. No Pi, tmux, network or live registry."""
+"""Offline tests for team_agent_lifecycle. No omp, tmux, network or live registry."""
 
 import json
 import os
@@ -100,20 +100,26 @@ class LiveModelTest(unittest.TestCase):
             path = session_dir / "2026_sid1.jsonl"
             filler = json.dumps({"type": "message", "text": "x" * 4000})
             entries = [
-                json.dumps(
-                    {"type": "model_change", "provider": "old", "modelId": "old-m"}
-                ),
+                json.dumps({"type": "model_change", "model": "old/old-m"}),
                 json.dumps({"type": "thinking_level_change", "thinkingLevel": "low"}),
                 *([filler] * 600),
                 json.dumps(
                     {
                         "type": "model_change",
-                        "provider": "claude-bridge",
-                        "modelId": "claude-sonnet-5-5",
+                        "model": "claude-bridge/claude-sonnet-5-5",
+                        "role": "default",
                     }
                 ),
                 *([filler] * 5),
                 json.dumps({"type": "thinking_level_change", "thinkingLevel": "high"}),
+                json.dumps(
+                    {
+                        "type": "model_change",
+                        "model": "other/fallback-m",
+                        "role": "fallback",
+                        "resolvedModelIsFallback": True,
+                    }
+                ),
                 filler,
             ]
             path.write_text("\n".join(entries) + "\n")
@@ -124,6 +130,27 @@ class LiveModelTest(unittest.TestCase):
                 lifecycle.ModelSettings("claude-bridge", "claude-sonnet-5-5", "high"),
             )
 
+    def test_auto_thinking_selector_and_null_level(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = pathlib.Path(tmp) / "-x"
+            session_dir.mkdir()
+            path = session_dir / "2026_sid2.jsonl"
+            entries = [
+                {"type": "model_change", "model": "anthropic/claude-opus-5"},
+                {"type": "thinking_level_change", "thinkingLevel": "high", "configured": "auto"},
+            ]
+            path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+            with mock.patch.dict(os.environ, {"TEAM_AGENT_SESSIONS_DIR": tmp}):
+                self.assertEqual(
+                    lifecycle.live_model_settings("sid2"),
+                    lifecycle.ModelSettings("anthropic", "claude-opus-5", "auto"),
+                )
+                path.write_text(json.dumps({"type": "thinking_level_change", "thinkingLevel": None}) + "\n")
+                self.assertEqual(
+                    lifecycle.live_model_settings("sid2"),
+                    lifecycle.ModelSettings(None, None, "off"),
+                )
+
     def test_missing_or_ambiguous_session_file(self) -> None:
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -131,6 +158,31 @@ class LiveModelTest(unittest.TestCase):
             self.assertRaises(lifecycle.LifecycleError),
         ):
             lifecycle.live_model_settings("nope")
+
+
+class SessionPathsTest(unittest.TestCase):
+    def test_default_root_and_cwd_buckets_follow_omp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(os.path.realpath(tmp))
+            home, temp = root / "home", root / "t"
+            env = {"HOME": str(home), "TMPDIR": str(temp)}
+            with mock.patch.dict(os.environ, env):
+                for name in ("TEAM_AGENT_SESSIONS_DIR", "PI_CODING_AGENT_DIR", "XDG_DATA_HOME"):
+                    os.environ.pop(name, None)
+                sessions = home / ".omp" / "agent" / "sessions"
+                self.assertEqual(lifecycle.sessions_dir(), sessions)
+                self.assertEqual(
+                    lifecycle.session_dir_for(home / "agents" / "dev-1"),
+                    sessions / "-agents-dev-1",
+                )
+                self.assertEqual(lifecycle.session_dir_for(home), sessions / "-")
+                self.assertEqual(lifecycle.session_dir_for(temp / "a" / "b"), sessions / "-tmp-a-b")
+                self.assertEqual(
+                    lifecycle.session_dir_for(root / "srv" / "x"),
+                    sessions / f"--{str(root / 'srv' / 'x').lstrip('/').replace('/', '-')}--",
+                )
+                os.environ["PI_CODING_AGENT_DIR"] = str(root / "agent")
+                self.assertEqual(lifecycle.sessions_dir(), root / "agent" / "sessions")
 
 
 class WorkflowTest(unittest.TestCase):
@@ -177,8 +229,7 @@ class WorkflowTest(unittest.TestCase):
             json.dumps(
                 {
                     "type": "model_change",
-                    "provider": "claude-bridge",
-                    "modelId": "claude-sonnet-5-5",
+                    "model": "claude-bridge/claude-sonnet-5-5",
                 }
             )
             + "\n"
@@ -546,9 +597,10 @@ class WorkflowTest(unittest.TestCase):
 
     def test_purge_archives_sessions_only_when_asked(self) -> None:
         original, _ = self.make_deleted_clone()
-        sessions = (
-            self.tmp / "sessions" / f"--{str(original).strip('/').replace('/', '-')}--"
+        relative = pathlib.Path(os.path.realpath(original)).relative_to(
+            os.path.realpath(tempfile.gettempdir())
         )
+        sessions = self.tmp / "sessions" / f"-tmp-{str(relative).replace('/', '-')}"
         sessions.mkdir(parents=True)
         (sessions / "2026_x.jsonl").write_text("{}\n")
         self.assertEqual(self.purge("--yes"), 0)

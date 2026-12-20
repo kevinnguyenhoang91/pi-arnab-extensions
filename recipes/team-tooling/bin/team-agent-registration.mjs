@@ -1,6 +1,6 @@
 #!/usr/bin/env -S node --experimental-strip-types --no-warnings
 
-// Print the name, duties and teams of the newest registration for a Pi session.
+// Print the name, duties and teams of the newest registration for an OMP session.
 // Used by `team-agent clone` to carry the source agent's duties to its clone.
 
 import { resolve } from "node:path";

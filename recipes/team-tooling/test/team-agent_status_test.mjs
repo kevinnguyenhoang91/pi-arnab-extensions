@@ -26,7 +26,7 @@ function processInfo(overrides = {}) {
 	return {
 		pid: 100,
 		ppid: 50,
-		comm: "pi",
+		comm: "omp",
 		cwd: CWD,
 		startTimeMs: PROCESS_START,
 		...overrides,
@@ -83,6 +83,14 @@ test("PID with a different working directory is unknown", () => {
 	const deps = liveDeps();
 	deps.readProcess = (pid) => processInfo({ pid, cwd: "/work/other" });
 	assert.equal(evaluateRegistration(registration(), deps).state, "unknown");
+});
+
+test("registered PID that is not an omp process is unknown", () => {
+	for (const comm of ["pi", "node"]) {
+		const deps = liveDeps();
+		deps.readProcess = (pid) => processInfo({ pid, comm });
+		assert.equal(evaluateRegistration(registration(), deps).state, "unknown", comm);
+	}
 });
 
 test("PID newer than registration is treated as possible reuse", () => {

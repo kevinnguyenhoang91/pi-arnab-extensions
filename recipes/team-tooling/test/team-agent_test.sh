@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline tests for team-agent and pi-session-lock. No real tmux or Pi is invoked.
+# Offline tests for team-agent and pi-session-lock. No real tmux or omp is invoked.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,7 +31,7 @@ case "$session" in
     session-unknown) echo 'unknown|fixture is inconsistent' ;;
     session-windowed) echo 'stopped|fixture process is absent' ;;
     session-fresh) echo 'unknown|no matching team registration exists' ;;
-    session-registered) echo 'stopped|no registered Pi process is running' ;;
+    session-registered) echo 'stopped|no registered omp process is running' ;;
     *) echo 'unknown|unexpected fixture session' ;;
 esac
 EOF
@@ -118,17 +118,17 @@ EOF
 cli_output="$(PI_TEAM_DIR="$tmp/team" "$root/bin/team-agent-status.mjs" session-running "$tmp/work")"
 [[ "$cli_output" == stopped\|* ]]
 
-cat >"$tmp/fake-pi" <<'EOF'
+cat >"$tmp/fake-omp" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >"$FAKE_PI_ARGS"
 touch "$FAKE_PI_STARTED"
 exec sleep 30
 EOF
-chmod +x "$tmp/fake-pi"
+chmod +x "$tmp/fake-omp"
 export FAKE_PI_ARGS="$tmp/pi.args"
 export FAKE_PI_STARTED="$tmp/pi.started"
 
-TEAM_AGENT_RUN_DIR="$tmp/run" PI_BIN="$tmp/fake-pi" \
+TEAM_AGENT_RUN_DIR="$tmp/run" PI_BIN="$tmp/fake-omp" \
     "$root/bin/pi-session-lock" session-stopped "$tmp/work" &
 background_pid=$!
 for _ in {1..50}; do
@@ -136,7 +136,7 @@ for _ in {1..50}; do
     sleep 0.05
 done
 [[ -e "$FAKE_PI_STARTED" ]]
-grep -q -- '--session session-stopped' "$FAKE_PI_ARGS"
+[[ "$(<"$FAKE_PI_ARGS")" == '--resume session-stopped' ]]
 
 set +e
 TEAM_AGENT_RUN_DIR="$tmp/run" PI_BIN=/bin/true \
@@ -151,20 +151,20 @@ background_pid=""
 TEAM_AGENT_RUN_DIR="$tmp/run" PI_BIN=/bin/true \
     "$root/bin/pi-session-lock" session-stopped "$tmp/work"
 
-# First launch of a cloned agent: bootstrap arguments reach Pi in order.
+# First launch of a cloned agent: bootstrap arguments reach omp in order.
 mkdir -p "$tmp/bootstrap/fresh-agent"
 printf 'claude-bridge' >"$tmp/bootstrap/fresh-agent/provider"
 printf 'claude-sonnet-5-5' >"$tmp/bootstrap/fresh-agent/model"
 printf 'high' >"$tmp/bootstrap/fresh-agent/thinking"
 printf -- '- register me\nsecond line' >"$tmp/bootstrap/fresh-agent/prompt.txt"
-cat >"$tmp/fake-pi-quick" <<'EOF'
+cat >"$tmp/fake-omp-quick" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"$FAKE_PI_ARGS"
 EOF
-chmod +x "$tmp/fake-pi-quick"
-TEAM_AGENT_RUN_DIR="$tmp/run" PI_BIN="$tmp/fake-pi-quick" \
+chmod +x "$tmp/fake-omp-quick"
+TEAM_AGENT_RUN_DIR="$tmp/run" PI_BIN="$tmp/fake-omp-quick" \
     "$root/bin/pi-session-lock" session-fresh "$tmp/work" --bootstrap "$tmp/bootstrap/fresh-agent"
-expected_args=$'--session-id\nsession-fresh\n--provider\nclaude-bridge\n--model\nclaude-sonnet-5-5\n--thinking\nhigh\n--\n- register me\nsecond line'
+expected_args=$'--session-id\nsession-fresh\n--model\nclaude-bridge/claude-sonnet-5-5\n--thinking\nhigh\n--\n- register me\nsecond line'
 [[ "$(<"$FAKE_PI_ARGS")" == "$expected_args" ]]
 set +e
 "$root/bin/pi-session-lock" session-fresh "$tmp/work" --bootstrap "$tmp/missing" >/dev/null 2>&1
@@ -249,11 +249,11 @@ set -e
 [[ $nm_skip_rc -eq 0 ]]
 grep -q 'skipping the NetworkManager wait' <<<"$nm_skip_output"
 grep -q -- '--retry-max-time 1' "$FAKE_CURL_LOG"
-grep -q '^ExecStartPre=.*team-agent-wait-online$' "$root/boot/pi-team-agents.service.example"
-grep -q 'sleep 60' "$root/boot/pi-team-agents.service.example"
-grep -q 'require-running' "$root/boot/pi-team-agents.service.example"
-grep -q '^TimeoutStartSec=360$' "$root/boot/pi-team-agents.service.example"
-grep -q '^Environment=COLORTERM=truecolor$' "$root/boot/pi-team-agents.service.example"
+grep -q '^ExecStartPre=.*team-agent-wait-online$' "$root/boot/omp-team-agents.service.example"
+grep -q 'sleep 60' "$root/boot/omp-team-agents.service.example"
+grep -q 'require-running' "$root/boot/omp-team-agents.service.example"
+grep -q '^TimeoutStartSec=360$' "$root/boot/omp-team-agents.service.example"
+grep -q '^Environment=COLORTERM=truecolor$' "$root/boot/omp-team-agents.service.example"
 
 if grep -q 'pipe-pane' "$FAKE_TMUX_LOG"; then
     echo 'launcher unexpectedly enabled continuous pane logging' >&2

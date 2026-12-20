@@ -15,9 +15,9 @@ see [Companion plugin compatibility](../../docs/plugin-compatibility.md).
 | **Compact At** (`packages/pi-compact-at`) | Compact at a token limit you choose, with a default (`/compact-at`) | limit in the context popover and bar, `/compact-at` | optional, inert until set |
 | **Team Console** (`packages/pi-team-console`) | Web UI for all agents: chat, board, status, phone friendly | | optional, recommended |
 | **Discord Remote** (`packages/discord-remote`) | The same remote chat over Discord | | optional alternative |
-| [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents) | Subagents inside one agent | running subagents list, waiting state | optional, encouraged |
-| [`@tintinweb/pi-tasks`](https://github.com/tintinweb/pi-tasks) | Existing session-based task lists | open tasks and recent completions | legacy alternative to Worklist |
-| [`pi-web-access`](https://www.npmjs.com/package/pi-web-access) | Web search and page fetch tools | not integrated | optional |
+
+OMP itself provides subagents (`task`), a session todo list (`todo`) and web search, so
+the Pi companions for those (`pi-subagents`, `pi-tasks`, `pi-web-access`) are not needed.
 
 Provider-specific extras (subscription usage meters, for example) are recipes, not
 recommendations: see [`../usage-meters`](../usage-meters/README.md).
@@ -25,7 +25,7 @@ recommendations: see [`../usage-meters`](../usage-meters/README.md).
 With Team Console installed and configured, top-level TUI and RPC sessions
 can be recorded by the hub even when they aren't team agents. For unregistered
 sessions, the default is 24 hours of retention after disconnect, longer if pinned.
-Use `PI_TEAM_CONSOLE=off pi` for a session that should not connect. See
+Use `PI_TEAM_CONSOLE=off omp` for a session that should not connect. See
 [Team Console access and retention](../../packages/pi-team-console/docs/configuration.md#unregistered-session-visibility-and-retention).
 
 ## Conventions
