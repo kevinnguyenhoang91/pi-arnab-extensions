@@ -22,7 +22,7 @@ function nextChange(h: ReturnType<typeof harness>): Promise<{ limit: number | nu
 
 const started = async (opts: Parameters<typeof harness>[0] = {}) => {
 	const h = harness(opts);
-	await h.fire("session_start", { reason: "startup" });
+	await h.fire("session_start");
 	return h;
 };
 

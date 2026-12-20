@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 
 import { checkLimit, parseLimit } from "./limit.ts";
 
-/** `~/.pi/agent/pi-compact-at.json`, or `$PI_COMPACT_AT_CONFIG`. Kept out of Pi's own settings on purpose. */
+/** `~/.pi/agent/pi-compact-at.json`, or `$PI_COMPACT_AT_CONFIG`. Kept out of the host's own settings on purpose. */
 export function configPath(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
 	const explicit = env.PI_COMPACT_AT_CONFIG?.trim();
 	if (explicit) return explicit;

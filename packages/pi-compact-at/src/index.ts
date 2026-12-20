@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentEndEvent, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 import { configPath, readDefault, writeDefault } from "./config.ts";
 import { decide } from "./decide.ts";
@@ -18,7 +18,7 @@ function notify(ctx: ExtensionContext | undefined, message: string, level: "info
 	try {
 		ctx?.ui?.notify(message, level);
 	} catch {
-		// No UI (print mode) or a context from before a reload: the notice is best effort.
+		// No UI (print mode) or a stale context: the notice is best effort.
 	}
 }
 
@@ -39,6 +39,15 @@ export function savedChoice(ctx: ExtensionContext): Choice {
 	return found;
 }
 
+/** A run that the person stopped: its last assistant message ended with `stopReason: "aborted"`. */
+export function endedAborted(messages: AgentEndEvent["messages"]): boolean {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role === "assistant") return message.stopReason === "aborted";
+	}
+	return false;
+}
+
 export default function piCompactAt(pi: ExtensionAPI): void {
 	const path = configPath();
 	let choice: Choice = { kind: "default" };
@@ -46,6 +55,8 @@ export default function piCompactAt(pi: ExtensionAPI): void {
 	let defaultLimit: number | null = null;
 	let lastProblem: string | undefined;
 	let ctxRef: ExtensionContext | undefined;
+	/** The session whose saved choice is in force. */
+	let boundSession: string | undefined;
 	/** What was last announced as the limit in force. */
 	let reported: { limit: number | null; source: LimitSource } = { limit: null, source: "none" };
 	/** Limit-triggered compactions in a row that were followed by a still-over-limit size. */
@@ -108,7 +119,7 @@ export default function piCompactAt(pi: ExtensionAPI): void {
 			const usage = ctx.getContextUsage();
 			tokens = typeof usage?.tokens === "number" ? usage.tokens : null;
 		} catch {
-			return;
+			return; // a stale context: nothing to measure
 		}
 		if (limit !== null && tokens !== null && awaitingResult) {
 			awaitingResult = false;
@@ -128,12 +139,15 @@ export default function piCompactAt(pi: ExtensionAPI): void {
 		const trigger: Triggered = { limit, tokens: Math.round(tokens) };
 		pi.events.emit(TRIGGERED_CHANNEL, trigger);
 		notify(ctx, `Compacting: context reached your ${formatTokens(limit)} limit (${formatTokens(trigger.tokens)})…`);
-		ctx.compact({
-			onError: (error) => {
-				awaitingResult = false;
-				notify(ctx, `Compaction failed: ${error.message}`, "warning");
-			},
-		});
+		// A failure reaches onError, a rejection of the returned promise, or both (depending on the mode): report it once.
+		let failed = false;
+		const fail = (error: unknown): void => {
+			if (failed) return;
+			failed = true;
+			awaitingResult = false;
+			notify(ctx, `Compaction failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+		};
+		ctx.compact({ onError: fail }).catch(fail);
 	}
 
 	const contextNow = (): string => {
@@ -193,6 +207,7 @@ export default function piCompactAt(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		ctxRef = ctx;
+		boundSession = ctx.sessionManager.getSessionId();
 		reset();
 		choice = savedChoice(ctx);
 		refreshDefault();
@@ -207,14 +222,29 @@ export default function piCompactAt(pi: ExtensionAPI): void {
 		stopWatching = watchFile(path, () => sync());
 	});
 
+	/** `/new`, `/resume` and forks keep this runtime: take up the other session's saved choice and announce a change. */
+	const switched = async (_event: unknown, ctx: ExtensionContext): Promise<void> => {
+		ctxRef = ctx;
+		const id = ctx.sessionManager.getSessionId();
+		if (id === boundSession) return; // the same session re-opened: nothing changed
+		boundSession = id;
+		reset();
+		choice = savedChoice(ctx);
+		sync();
+	};
+	pi.on("session_switch", switched);
+	pi.on("session_branch", switched);
+
 	pi.on("session_shutdown", async () => {
 		stopWatching?.();
 		stopWatching = undefined;
 	});
 
-	pi.on("agent_settled", async (event, ctx) => {
+	// Only the run's last end: an end with a continuation scheduled is mid-run, and compacting would abort it.
+	pi.on("agent_end", async (event, ctx) => {
+		if (event.willContinue === true) return;
 		ctxRef = ctx;
-		evaluate(ctx, event.aborted === true);
+		evaluate(ctx, endedAborted(event.messages));
 	});
 
 	pi.registerCommand("compact-at", {

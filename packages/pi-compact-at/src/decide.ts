@@ -5,7 +5,7 @@ export const MAX_FUTILE = 2;
 
 export interface Situation {
 	limit: number | null;
-	/** Pi's current context size; null while unknown (right after a compaction, until the next response). */
+	/** The current context size; null while it cannot be measured (no model selected). */
 	tokens: number | null;
 	/** The run ended because it was aborted (Escape): do not act on the user's stop. */
 	aborted: boolean;

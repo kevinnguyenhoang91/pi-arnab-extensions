@@ -1,9 +1,10 @@
 # pi-compact-at
 
-Compact a Pi session at a token limit **you** choose, whatever the model's
-context window. For example, compact at 250k on a 1M-token model, so long
-sessions stay cheap and focused. Pi's own threshold (window minus
-`compaction.reserveTokens`) stays on as the safety net.
+An [OMP](https://github.com/can1357/oh-my-pi) extension: compact a session at a
+token limit **you** choose, whatever the model's context window. For example,
+compact at 250k on a 1M-token model, so long sessions stay cheap and focused.
+OMP's own auto-compaction threshold (`compaction.thresholdPercent` /
+`compaction.thresholdTokens`) stays on as the safety net.
 
 It registers no tools and adds nothing to the system prompt or the messages the
 model sees, so loading it costs no context. It does nothing until you set a limit.
@@ -37,18 +38,18 @@ compact every run.
 
 So that forgetting to set a limit does not mean overshooting, a **default** can
 apply to every session that has no choice of its own. It lives in
-`~/.pi/agent/pi-compact-at.json` (or `$PI_COMPACT_AT_CONFIG`), outside Pi's own settings:
+`~/.pi/agent/pi-compact-at.json` (or `$PI_COMPACT_AT_CONFIG`), outside OMP's own settings:
 
 ```json
 { "defaultLimit": 250000 }
 ```
 
 `250k` as text is accepted too. Set it with `/compact-at global 250k` or by
-editing the file; there is no restart or `/reload`. Every running session
+editing the file; there is no restart. Every running session
 watches the file, so an edit is noticed within a moment, even by an idle
 session, and shown in the console at once. It is acted on at each session's
 next run end (nothing compacts because a file changed). A model whose window is smaller than the default is unaffected
-(Pi's own threshold fires first). A session's own limit, or its `off`, beats the
+(OMP's own threshold fires first). A session's own limit, or its `off`, beats the
 default; `/compact-at default` goes back to following it.
 
 A bad edit (invalid JSON, a limit under 50k) keeps the last good default and is
@@ -57,15 +58,17 @@ parse.
 
 ## How it behaves
 
-- **When:** only after a run has fully settled (`agent_settled`), never in the
-  middle of one. Compacting aborts a running turn, so a long autonomous run can
+- **When:** only after a run has fully ended (an `agent_end` with no continuation
+  scheduled), never in the middle of one. Compacting aborts a running turn, so a long autonomous run can
   go past the limit before it is checked; this is a soft target, not a hard cap.
 - **Skipped:** when you aborted the run (Escape), when messages are queued (another
-  run follows and checks again), and while Pi reports the size as unknown (right
-  after a compaction, until the next response).
+  run follows and checks again), and while OMP cannot measure the context (no
+  model selected).
 - **Per session:** a session's own choice (a limit, `off`, or `default`) is saved in
-  the session (a custom entry), so it survives `/reload` and resuming. A new
-  session follows the default; a fork keeps its parent's choice.
+  the session (a custom entry), so it survives restarts and resuming. `/new`,
+  `/resume` and forks take up the other session's choice (and announce it): a new
+  session follows the default; a fork keeps its parent's choice. Subagents
+  (`task`) follow the default.
 - **Setting it while idle:** if the context is already over the new limit, it
   compacts straight away.
 - **Announced:** one notice, "Compacting: context reached your 250k limit (262k)…".
@@ -88,4 +91,4 @@ All on `pi.events`; no import needed.
 - `pi-compact-at:changed:v1` with `{ limit, source }`, whenever the limit in force
   changes (including by an edit of the file, noticed within a moment).
 - `pi-compact-at:triggered:v1` with `{ limit, tokens }`, emitted just before a
-  limit-triggered compaction starts (Pi itself labels it a manual compaction).
+  limit-triggered compaction starts (OMP itself labels it a manual compaction).

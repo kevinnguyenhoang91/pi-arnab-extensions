@@ -50,16 +50,20 @@ export function harness(opts: { entries?: unknown[]; config?: unknown } = {}) {
 		appendEntry: (customType: string, data: unknown) => void saved.push({ type: "custom", customType, data }),
 	};
 
-	const state = { tokens: 100_000 as number | null, idle: true, queued: false, throws: false };
+	const state = { tokens: 100_000 as number | null, idle: true, queued: false, throws: false, compactRejects: undefined as Error | undefined };
+	const session = { id: "session-1", entries: [...(opts.entries ?? [])] };
 	const ctx = {
 		getContextUsage: () => {
 			if (state.throws) throw new Error("stale context");
-			return { tokens: state.tokens, contextWindow: 1_000_000, percent: state.tokens === null ? null : state.tokens / 10_000 };
+			return state.tokens === null ? undefined : { tokens: state.tokens, contextWindow: 1_000_000, percent: state.tokens / 10_000 };
 		},
 		isIdle: () => state.idle,
 		hasPendingMessages: () => state.queued,
-		compact: (options?: { onError?: (error: Error) => void }) => void compactions.push(options),
-		sessionManager: { getEntries: () => [...(opts.entries ?? [])] },
+		compact: async (options?: { onError?: (error: Error) => void }) => {
+			compactions.push(options);
+			if (state.compactRejects) throw state.compactRejects;
+		},
+		sessionManager: { getEntries: () => [...session.entries], getSessionId: () => session.id },
 		ui: { notify: (message: string, level = "info") => void notices.push({ message, level }) },
 	};
 
@@ -82,10 +86,22 @@ export function harness(opts: { entries?: unknown[]; config?: unknown } = {}) {
 		fire: async (name: string, event: any = {}) => {
 			for (const handler of handlers.get(name) ?? []) await handler(event, ctx);
 		},
-		/** A run ends with the given context size. */
-		settle: async (tokens: number | null, event: { aborted?: boolean } = {}) => {
+		/** A model loop ends with the given context size; `willContinue`: the run goes on. */
+		settle: async (tokens: number | null, event: { aborted?: boolean; willContinue?: boolean } = {}) => {
 			state.tokens = tokens;
-			for (const handler of handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled", aborted: false, ...event }, ctx);
+			const messages = [
+				{ role: "user", content: "go" },
+				{ role: "assistant", stopReason: event.aborted ? "aborted" : "stop", content: [] },
+				...(event.aborted ? [{ role: "custom", customType: "note" }] : []),
+			];
+			const end = { type: "agent_end", messages, ...(event.willContinue ? { willContinue: true } : {}) };
+			for (const handler of handlers.get("agent_end") ?? []) await handler(end, ctx);
+		},
+		/** The runtime moves to another session (`/new`, `/resume`, a fork), or re-opens this one with the same id. */
+		switchTo: async (id: string, entries: unknown[], event = "session_switch") => {
+			session.id = id;
+			session.entries = [...entries];
+			for (const handler of handlers.get(event) ?? []) await handler({ type: event, reason: "resume", previousSessionFile: undefined }, ctx);
 		},
 		command: (args: string) => commands.get("compact-at")!.handler(args, ctx),
 		request: (operation: string, extra: Record<string, unknown> = {}) => {

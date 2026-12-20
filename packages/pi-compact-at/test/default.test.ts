@@ -8,7 +8,7 @@ import { LIMIT_ENTRY, harness } from "./helpers.ts";
 const entry = (limit: number | null | string) => ({ type: "custom", customType: LIMIT_ENTRY, data: { limit } });
 const started = async (opts: Parameters<typeof harness>[0] = {}) => {
 	const h = harness(opts);
-	await h.fire("session_start", { reason: "startup" });
+	await h.fire("session_start");
 	return h;
 };
 
