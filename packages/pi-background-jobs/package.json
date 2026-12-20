@@ -1,17 +1,16 @@
 {
   "name": "pi-background-jobs",
   "version": "0.1.0",
-  "description": "Focused background shell jobs for Pi with reload-preserving processes, durable logs, completion notifications, a footer, and Discord Remote integration.",
+  "description": "Focused background shell jobs for omp with session-scoped processes, durable logs, completion notifications, a footer, and Discord Remote integration.",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "keywords": ["pi-package"],
   "scripts": {
     "test": "node --experimental-strip-types --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test"
   },
-  "pi": {
+  "omp": {
     "extensions": ["./src/index.ts"]
   },
   "dependencies": {
@@ -19,15 +18,13 @@
     "pi-output-store": "*"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
-    "typebox": "*"
+    "@oh-my-pi/omptype": "*",
+    "@oh-my-pi/pi-coding-agent": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.5.2",
-    "@earendil-works/pi-tui": "1.5.2",
+    "@oh-my-pi/omptype": "19.8.4",
+    "@oh-my-pi/pi-coding-agent": "19.8.4",
     "@types/node": "^22.0.0",
-    "typebox": "1.3.27",
     "typescript": "^5.9.0"
   },
   "engines": {

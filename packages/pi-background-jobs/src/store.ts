@@ -49,7 +49,7 @@ export class JobStore {
 				task.status = "failed";
 				task.pid = null;
 				task.completed_at ??= new Date().toISOString();
-				task.error = "Pi exited before the job completed; the process was not adopted after restart";
+				task.error = "omp exited before the job completed; the process was not adopted after restart";
 				task.deadline_at = null;
 				await this.save(task);
 			}

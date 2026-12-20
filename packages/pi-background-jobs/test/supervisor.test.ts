@@ -77,58 +77,6 @@ test("nonzero exits and timeouts fail with durable metadata", async (t) => {
 	assert.equal(terminal.deadline_at, null);
 });
 
-test("reload detachment preserves the process and defers completion exactly once", async (t) => {
-	const { supervisor, delivered, deliver, onError, sessionId } = await fixture(t);
-	const started = await supervisor.start(sessionId, {
-		name: "Reload job",
-		command: "printf 'started\\n'; sleep 0.2; printf 'finished\\n'",
-		cwd: "/tmp",
-	});
-	supervisor.detach();
-	const pid = started.pid;
-	await delay(350);
-	assert.equal(delivered.length, 0, "disposed extension must not receive completion");
-	assert.equal(supervisor.resolve(started.id, sessionId).task.status, "completed");
-	supervisor.rebind(deliver, () => {}, onError);
-	assert.equal(delivered.length, 1);
-	supervisor.rebind(deliver, () => {}, onError);
-	assert.equal(delivered.length, 1, "rebinding must not replay delivered notifications");
-	assert.match(await readFile(started.output_path, "utf8"), /started\nfinished\n/);
-	assert.ok(pid && pid > 0);
-});
-
-test("reload rebind waits for log and durable metadata finalization", async (t) => {
-	const { supervisor, delivered, deliver, onError, sessionId } = await fixture(t);
-	const store = (supervisor as any).store;
-	const originalSave = store.save.bind(store);
-	let terminalSaveStarted!: () => void;
-	const saveStarted = new Promise<void>((resolve) => { terminalSaveStarted = resolve; });
-	let releaseTerminalSave!: () => void;
-	const saveGate = new Promise<void>((resolve) => { releaseTerminalSave = resolve; });
-	store.save = async (task: JobTask) => {
-		if (task.status === "completed") {
-			terminalSaveStarted();
-			await saveGate;
-		}
-		await originalSave(task);
-	};
-	const started = await supervisor.start(sessionId, {
-		name: "Finalization barrier",
-		command: "printf 'complete output\\n'",
-		cwd: "/tmp",
-	});
-	supervisor.detach();
-	await saveStarted;
-	supervisor.rebind(deliver, () => {}, onError);
-	assert.equal(delivered.length, 0, "finished is not publishable until finalization completes");
-	releaseTerminalSave();
-	await supervisor.resolve(started.id, sessionId).done;
-	assert.equal(delivered.length, 1);
-	assert.match(await readFile(started.output_path, "utf8"), /complete output/);
-	supervisor.rebind(deliver, () => {}, onError);
-	assert.equal(delivered.length, 1);
-});
-
 test("terminal metadata is still saved after output close failure", async (t) => {
 	const { supervisor, delivered, errors, sessionId } = await fixture(t);
 	const started = await supervisor.start(sessionId, {
@@ -315,14 +263,14 @@ test("footer status distinguishes running jobs and aggregates unseen finished jo
 		status: "running",
 	};
 	assert.equal(formatJobsStatus([], []), undefined);
-	assert.equal(formatJobsStatus([base], []), "🧵 1 job running · /jobs");
+	assert.equal(formatJobsStatus([base], []), "🧵 1 job running · /bg-jobs");
 	assert.equal(
 		formatJobsStatus([base, { ...base, id: "job-2" }], []),
-		"🧵 2 jobs running · /jobs",
+		"🧵 2 jobs running · /bg-jobs",
 	);
 	assert.equal(
 		formatJobsStatus([{ ...base, status: "completed" }], [{ ...base, status: "completed" }]),
-		"🧵 1 finished · /jobs",
+		"🧵 1 finished · /bg-jobs",
 	);
 	assert.equal(
 		formatJobsStatus([base], [
@@ -330,6 +278,6 @@ test("footer status distinguishes running jobs and aggregates unseen finished jo
 			{ ...base, status: "completed" },
 			{ ...base, status: "killed" },
 		]),
-		"🧵 1 of 4 jobs running · /jobs",
+		"🧵 1 of 4 jobs running · /bg-jobs",
 	);
 });

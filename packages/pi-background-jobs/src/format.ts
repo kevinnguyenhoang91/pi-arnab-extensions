@@ -8,7 +8,7 @@ export function formatJobsStatus(tasks: JobTask[], unseenFinished: JobTask[]): s
 	if (running && finished) parts.push(`${running} of ${running + finished} jobs running`);
 	else if (running) parts.push(`${running} ${running === 1 ? "job" : "jobs"} running`);
 	if (finished && !running) parts.push(`${finished} finished`);
-	return `🧵 ${parts.join(" · ")} · /jobs`;
+	return `🧵 ${parts.join(" · ")} · /bg-jobs`;
 }
 
 export function formatJobList(tasks: JobTask[]): string {

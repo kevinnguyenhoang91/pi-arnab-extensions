@@ -8,10 +8,12 @@ import test from "node:test";
 import backgroundJobsExtension from "../src/index.ts";
 import type { JobTask } from "../src/types.ts";
 
-const SESSION = "background-job-reload-session";
+const SESSION = "background-job-session";
+// Footer color assertions need ANSI output regardless of the caller's terminal settings.
+delete process.env.NO_COLOR;
 
-function internalOutputPath(root: string, id: string): string {
-	return join(root, "output", SESSION, `${id}.output`);
+function internalOutputPath(root: string, session: string, id: string): string {
+	return join(root, "output", session, `${id}.output`);
 }
 
 async function waitFor(predicate: () => boolean, what: string): Promise<void> {
@@ -51,6 +53,7 @@ function createHarness(extension: typeof backgroundJobsExtension) {
 		sendMessage(message: unknown) { notifications.push(message); },
 	};
 	extension(pi as any);
+	let currentSession = SESSION;
 	const ctx = {
 		cwd: "/tmp",
 		hasUI: true,
@@ -58,23 +61,27 @@ function createHarness(extension: typeof backgroundJobsExtension) {
 			notify() {},
 			setStatus(_key: string, text: string | undefined) { statuses.push(text); },
 		},
-		sessionManager: { getSessionId: () => SESSION },
+		sessionManager: { getSessionId: () => currentSession },
 	};
 	return {
 		notifications,
 		statuses,
 		busHandlers,
-		async start(reason: "startup" | "reload") { await handlers.get("session_start")!({ reason }, ctx); },
-		async shutdown(reason: "reload" | "quit") { await handlers.get("session_shutdown")!({ reason }, ctx); },
+		async start() { await handlers.get("session_start")!({}, ctx); },
+		async switchTo(session: string, event: "session_switch" | "session_branch" = "session_switch") {
+			currentSession = session;
+			await handlers.get(event)!({ reason: event === "session_switch" ? "resume" : "fork" }, ctx);
+		},
+		async shutdown() { await handlers.get("session_shutdown")!({}, ctx); },
 		async call(name: string, params: Record<string, unknown>) {
 			return tools.get(name).execute(`call-${name}`, params, undefined, undefined, ctx);
 		},
-		async command(args = "") { await commands.get("jobs").handler(args, ctx); },
+		async command(args = "") { await commands.get("bg-jobs").handler(args, ctx); },
 	};
 }
 
-test("fresh-module reload preserves PID and logs, then restart retains only history", async (t) => {
-	const root = await mkdtemp(join(tmpdir(), "pi-background-jobs-reload-"));
+test("same-session switch keeps jobs running; switching sessions stops them and restart retains only history", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "pi-background-jobs-session-"));
 	const marker = join(root, "pids");
 	const previousRoot = process.env.PI_JOBS_DIR;
 	const previousOutputRoot = process.env.PI_JOBS_OUTPUT_DIR;
@@ -82,7 +89,7 @@ test("fresh-module reload preserves PID and logs, then restart retains only hist
 	process.env.PI_JOBS_OUTPUT_DIR = join(root, "output");
 	const harnesses: Array<ReturnType<typeof createHarness>> = [];
 	t.after(async () => {
-		for (const harness of harnesses) await harness.shutdown("quit").catch(() => undefined);
+		for (const harness of harnesses) await harness.shutdown().catch(() => undefined);
 		if (previousRoot === undefined) delete process.env.PI_JOBS_DIR;
 		else process.env.PI_JOBS_DIR = previousRoot;
 		if (previousOutputRoot === undefined) delete process.env.PI_JOBS_OUTPUT_DIR;
@@ -92,9 +99,9 @@ test("fresh-module reload preserves PID and logs, then restart retains only hist
 
 	const first = createHarness(backgroundJobsExtension);
 	harnesses.push(first);
-	await first.start("startup");
+	await first.start();
 	const startedResult = await first.call("job_run", {
-		name: "Reload continuity",
+		name: "Session continuity",
 		command: `echo $$ >> ${marker}; sleep 0.4; echo finished`,
 	});
 	assert.deepEqual(Object.keys(startedResult.details), ["id"]);
@@ -102,46 +109,47 @@ test("fresh-module reload preserves PID and logs, then restart retains only hist
 	assert.equal(started.command, undefined);
 	assert.equal(started.session_id, undefined);
 	assert.equal(started.output_path, undefined);
-	const startedOutput = internalOutputPath(root, started.id);
+	const startedOutput = internalOutputPath(root, SESSION, started.id);
 	const originalPid = started.pid;
 	assert.ok(originalPid);
 	assert.match(first.statuses.at(-1) ?? "", /1 job running/);
 	assert.match(first.statuses.at(-1) ?? "", /48;2;183;223;255/);
 
-	await first.shutdown("reload");
-	assert.equal([...first.busHandlers.values()].reduce((sum, handlers) => sum + handlers.size, 0), 0);
-	const reloadSpecifier = "../src/index.ts?jobs-reload-test";
-	const secondExtension = (await import(reloadSpecifier)).default as typeof backgroundJobsExtension;
-	const second = createHarness(secondExtension);
-	harnesses.push(second);
-	await second.start("reload");
-	const adopted = (await second.call("job_status", { taskId: started.id })).details.tasks[0] as JobTask;
-	assert.equal(adopted.pid, originalPid, "reload retained the exact child PID");
-	assert.equal((await readFile(marker, "utf8")).trim().split("\n").length, 1, "reload did not rerun the command");
-	await waitFor(() => second.notifications.length === 1, "one terminal notification after reload");
-	assert.equal(first.notifications.length, 0);
-	assert.equal(second.notifications[0].customType, "background-job-finished");
-	assert.equal(second.notifications[0].details.status, "completed");
-	assert.equal(second.notifications[0].details.outputPath, undefined);
-	assert.match(second.statuses.at(-1) ?? "", /1 finished/);
-	assert.doesNotMatch(second.statuses.at(-1) ?? "", /\x1b\[/, "finished-only footer has no ANSI background");
+	await first.switchTo(SESSION);
+	const kept = (await first.call("job_status", { taskId: started.id })).details.tasks[0] as JobTask;
+	assert.equal(kept.pid, originalPid, "same-session switch kept the exact child PID");
+	await waitFor(() => first.notifications.length === 1, "terminal notification after same-session switch");
+	assert.equal(first.notifications[0].customType, "background-job-finished");
+	assert.equal(first.notifications[0].details.status, "completed");
+	assert.equal(first.notifications[0].details.outputPath, undefined);
+	assert.match(first.statuses.at(-1) ?? "", /1 finished/);
+	assert.doesNotMatch(first.statuses.at(-1) ?? "", /\x1b\[/, "finished-only footer has no ANSI background");
 	assert.match(await readFile(startedOutput, "utf8"), /finished\n/);
-	await second.command();
-	assert.equal(second.statuses.at(-1), undefined, "/jobs clears unseen terminal footer state");
+	await first.command();
+	assert.equal(first.statuses.at(-1), undefined, "/bg-jobs clears unseen terminal footer state");
 
-	await second.shutdown("quit");
-	const restartSpecifier = "../src/index.ts?jobs-restart-test";
-	const thirdExtension = (await import(restartSpecifier)).default as typeof backgroundJobsExtension;
-	const third = createHarness(thirdExtension);
-	harnesses.push(third);
-	await third.start("startup");
-	const historical = (await third.call("job_status", { taskId: started.id })).details.tasks[0] as JobTask;
+	const running = await first.call("job_run", { name: "Long", command: "sleep 30" });
+	await first.switchTo("other-session", "session_branch");
+	assert.equal(first.notifications.length, 1, "stopping the old session's jobs sends no notification");
+	await assert.rejects(() => first.call("job_status", { taskId: running.details.id }), /job not found/);
+	assert.deepEqual((await first.call("job_status", {})).details.tasks, []);
+
+	await first.switchTo(SESSION);
+	const stopped = (await first.call("job_status", { taskId: running.details.id })).details.tasks[0] as JobTask;
+	assert.equal(stopped.status, "killed");
+	assert.equal(stopped.pid, null);
+	await first.shutdown();
+
+	const second = createHarness(backgroundJobsExtension);
+	harnesses.push(second);
+	await second.start();
+	const historical = (await second.call("job_status", { taskId: started.id })).details.tasks[0] as JobTask;
 	assert.equal(historical.status, "completed");
 	assert.equal(historical.pid, null);
-	assert.equal(third.notifications.length, 0);
-	assert.equal((await readFile(marker, "utf8")).trim().split("\n").length, 1, "cold restart did not relaunch history");
-	await third.command("clear");
-	await assert.rejects(() => third.call("job_status", { taskId: started.id }), /job not found/);
+	assert.equal(second.notifications.length, 0);
+	assert.equal((await readFile(marker, "utf8")).trim().split("\n").length, 1, "restart did not relaunch history");
+	await second.command("clear");
+	await assert.rejects(() => second.call("job_status", { taskId: started.id }), /job not found/);
 	await assert.rejects(() => readFile(startedOutput), /ENOENT/);
 });
 
@@ -153,14 +161,14 @@ test("tool surface hides internal paths and job_export exceeds the inspection ca
 	process.env.PI_JOBS_OUTPUT_DIR = join(root, "output");
 	const harness = createHarness(backgroundJobsExtension);
 	t.after(async () => {
-		await harness.shutdown("quit").catch(() => undefined);
+		await harness.shutdown().catch(() => undefined);
 		if (previousRoot === undefined) delete process.env.PI_JOBS_DIR;
 		else process.env.PI_JOBS_DIR = previousRoot;
 		if (previousOutputRoot === undefined) delete process.env.PI_JOBS_OUTPUT_DIR;
 		else process.env.PI_JOBS_OUTPUT_DIR = previousOutputRoot;
 		await rm(root, { recursive: true, force: true });
 	});
-	await harness.start("startup");
+	await harness.start();
 	const started = await harness.call("job_run", {
 		name: "Export",
 		command: "printf '%060000d' 0",
@@ -193,14 +201,14 @@ test("job_clear validates input and deletes only finished jobs", async (t) => {
 	process.env.PI_JOBS_OUTPUT_DIR = join(root, "output");
 	const harness = createHarness(backgroundJobsExtension);
 	t.after(async () => {
-		await harness.shutdown("quit").catch(() => undefined);
+		await harness.shutdown().catch(() => undefined);
 		if (previousRoot === undefined) delete process.env.PI_JOBS_DIR;
 		else process.env.PI_JOBS_DIR = previousRoot;
 		if (previousOutputRoot === undefined) delete process.env.PI_JOBS_OUTPUT_DIR;
 		else process.env.PI_JOBS_OUTPUT_DIR = previousOutputRoot;
 		await rm(root, { recursive: true, force: true });
 	});
-	await harness.start("startup");
+	await harness.start();
 	const running = (await harness.call("job_run", {
 		name: "Running",
 		command: "sleep 60",
@@ -222,8 +230,8 @@ test("job_clear validates input and deletes only finished jobs", async (t) => {
 		/exactly one/,
 	);
 	await assert.rejects(() => harness.call("job_clear", { taskId: running.id }), /cannot clear running job/);
-	const runningOutput = internalOutputPath(root, running.id);
-	const completedOutput = internalOutputPath(root, completed.id);
+	const runningOutput = internalOutputPath(root, SESSION, running.id);
+	const completedOutput = internalOutputPath(root, SESSION, completed.id);
 	await readFile(runningOutput);
 	await readFile(join(root, SESSION, `${running.id}.json`));
 

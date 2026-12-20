@@ -18,7 +18,6 @@ interface JobEntry {
 	settle: () => void;
 	saveChain: Promise<void>;
 	finished: boolean;
-	finalized: boolean;
 	notified: boolean;
 	seen: boolean;
 	requestedStatus: "failed" | "killed" | null;
@@ -46,7 +45,6 @@ function newEntry(task: JobTask, historical = false): JobEntry {
 		settle,
 		saveChain: Promise.resolve(),
 		finished: historical,
-		finalized: historical,
 		notified: historical,
 		seen: historical,
 		requestedStatus: null,
@@ -94,17 +92,7 @@ export class JobSupervisor {
 		this.onStateChange?.();
 	}
 
-	rebind(deliver: DeliverJob, onStateChange: () => void, onError: (error: Error) => void): void {
-		this.deliver = deliver;
-		this.onStateChange = onStateChange;
-		this.onError = onError;
-		this.onStateChange();
-		for (const entry of this.entries.values()) {
-			if (entry.finished && entry.finalized && !entry.notified) this.publish(entry);
-		}
-	}
-
-	detach(): void {
+	private detach(): void {
 		this.deliver = undefined;
 		this.onStateChange = undefined;
 		this.onError = undefined;
@@ -304,7 +292,7 @@ export class JobSupervisor {
 		const running = [...this.entries.values()].filter((entry) => !entry.finished && entry.task.status === "running");
 		await Promise.all(running.map(async (entry) => {
 			entry.requestedStatus = "killed";
-			entry.terminationError = "Stopped during Pi shutdown";
+			entry.terminationError = "Stopped during session shutdown";
 			this.signal(entry, "SIGTERM");
 			entry.killTimer = setTimeout(() => this.signal(entry, "SIGKILL"), this.killGraceMs);
 			await entry.done;
@@ -368,7 +356,6 @@ export class JobSupervisor {
 		} catch (error) {
 			this.onError?.(error instanceof Error ? error : new Error(String(error)));
 		}
-		entry.finalized = true;
 		try {
 			this.onStateChange?.();
 		} catch (error) {

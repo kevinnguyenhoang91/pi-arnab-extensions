@@ -1,20 +1,19 @@
 # pi-background-jobs
 
-Focused background shell jobs for Pi. Six tools, temporary bounded output,
+Focused background shell jobs for [oh-my-pi](https://github.com/can1357/oh-my-pi) (`omp`). Six tools, temporary bounded output,
 automatic completion notifications, a session footer, and no agent/provider
 subsystems.
-
-**Related project:** I’ve used [`pi-background-tasks`](https://pi.dev/packages/pi-background-tasks), and it manages background tasks very well—do take a look, especially if you also need delegated agents, Fusion workflows, attested runs, or Anthropic attribution. This smaller package simply reflects my own preferences: [`pi-subagents`](https://github.com/tintinweb/pi-subagents) already handles agents, I only need run/status/logs/export/kill/clear here, and every job survives `/reload` by default.
 
 ## Features
 
 - `job_run`, `job_status`, `job_logs`, `job_export`, `job_kill`, and `job_clear`
-- `/jobs` lists running and recent session jobs; `/jobs clear` permanently
-  removes finished jobs and their internal files
-- `/reload` preserves every running job with the same process, PID, output
-  streams, start time, and absolute timeout
-- Full Pi shutdown stops running jobs; restart preserves history but never
-  relaunches commands or adopts persisted PIDs
+- `/bg-jobs` lists running and recent session jobs; `/bg-jobs clear` permanently
+  removes finished jobs and their internal files (omp's built-in `/jobs` is a
+  different command)
+- Jobs belong to the session that started them. Re-opening the same session
+  (for example `/reload`) keeps them running; switching, branching, or forking
+  to another session stops them, and exiting omp stops them too. History is
+  kept, but commands are never relaunched and persisted PIDs are never adopted
 - POSIX process groups let timeout and kill terminate the whole process tree
 - Combined stdout/stderr recent output with bounded 50 KB tool reads
 - Atomic permanent export of all retained output across both segments
@@ -33,12 +32,15 @@ POSIX/Bash environment; Windows process-tree behavior is not verified.
 Install the monorepo and select this extension, or load a local clone directly:
 
 ```bash
-pi -e /path/to/pi-arnab-extensions/packages/pi-background-jobs/src/index.ts
+omp install git:github.com/hirak99/pi-arnab-extensions@main
+omp -e /path/to/pi-arnab-extensions/packages/pi-background-jobs/src/index.ts
 ```
 
-The `job_*` tools, storage, and EventBus channels are distinct from
-`pi-background-tasks`. Both packages register `/jobs`; if that command collision
-matters during side-by-side use, disable one package's command surface.
+Picking up new extension code requires restarting `omp`.
+
+The `job_*` tools are approval-tiered: `job_run` is `exec` (it runs a shell
+command), `job_status`/`job_logs` are `read`, and `job_export`, `job_kill`, and
+`job_clear` are `write`.
 
 ## Tools
 
@@ -67,8 +69,8 @@ OS permissions and are not sandboxed.
 The footer shows running counts and aggregates unseen completed, failed, and
 killed jobs as `N finished`. When running and finished jobs are both present,
 the footer combines them as `N of M jobs running`. This presentation is
-statusbar-only: `/jobs` and the agent tools retain individual outcomes. `/jobs`
-lists the jobs and clears their unseen footer notices. `/jobs clear` and
+statusbar-only: `/bg-jobs` and the agent tools retain individual outcomes. `/bg-jobs`
+lists the jobs and clears their unseen footer notices. `/bg-jobs clear` and
 `job_clear(allFinished=true)` permanently remove all completed, failed, and
 killed jobs owned by the current session, including their metadata and output
 logs. `job_clear(taskId=...)` removes one finished job and returns a concise
@@ -108,17 +110,11 @@ Temporary output may disappear during external temporary-directory cleanup or
 reboot. Cold restore and log reads tolerate missing files. Use `job_export` to
 save retained output to an explicit permanent location.
 Ending, failing, or killing a job retains its recent output; only `job_clear`,
-`/jobs clear`, external temporary cleanup, or explicit deletion removes it.
+`/bg-jobs clear`, external temporary cleanup, or explicit deletion removes it.
 
-Pi's extension loader replaces modules during `/reload`. This extension leaves
-its supervisor at `Symbol.for("pi-background-jobs.supervisor")` on `globalThis`;
-the fresh module adopts it and rebinds only notification/UI callbacks. The
-actual `ChildProcess` handles and streams remain alive. If a job finishes during
-the handoff, its completion is delivered once after rebinding.
-
-A full shutdown sends SIGTERM and then SIGKILL after a grace period. Terminal
+Stopping a session's jobs (session switch or omp exit) sends SIGTERM and then SIGKILL after a grace period. Terminal
 metadata is saved after output closes. Cold restore never signals or adopts an
-old PID. If Pi crashed while a job was running, its historical record is marked
+old PID. If omp crashed while a job was running, its historical record is marked
 as not adopted rather than accidentally relaunched.
 
 ## Discord Remote
