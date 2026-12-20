@@ -4,9 +4,6 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "keywords": [
-    "pi-package"
-  ],
   "workspaces": [
     "packages/*"
   ],
@@ -14,13 +11,43 @@
     "build": "npm run build --workspace=pi-discord-remote",
     "check": "npm run check --workspace=pi-output-store && npm run check --workspace=pi-durable-inbox && npm run check --workspace=pi-discord-remote && npm run check --workspace=pi-agentic-team && npm run check --workspace=pi-worklist && npm run check --workspace=pi-watch && npm run check --workspace=pi-background-jobs && npm run check --workspace=pi-compact-at && npm run check --workspace=pi-team-console"
   },
-  "pi": {
-    "extensions": [
-      "./packages/agentic-team/src/index.ts",
-      "./packages/pi-background-jobs/src/index.ts",
-      "./packages/pi-compact-at/src/index.ts",
-      "./packages/pi-watch/src/index.ts",
-      "./packages/pi-worklist/src/index.ts"
-    ]
+  "omp": {
+    "features": {
+      "agentic-team": {
+        "description": "Register agents, discover teammates, and exchange direct messages, replies and broadcasts",
+        "default": true,
+        "extensions": ["./packages/agentic-team/src/index.ts"]
+      },
+      "worklist": {
+        "description": "Personal and delegated tasks in a shared local worklist",
+        "default": true,
+        "extensions": ["./packages/pi-worklist/src/index.ts"]
+      },
+      "background-jobs": {
+        "description": "Background shell jobs with durable logs and completion notifications",
+        "default": true,
+        "extensions": ["./packages/pi-background-jobs/src/index.ts"]
+      },
+      "watch": {
+        "description": "Notify the agent when an external condition changes",
+        "default": true,
+        "extensions": ["./packages/pi-watch/src/index.ts"]
+      },
+      "compact-at": {
+        "description": "Compact the session at a token limit you choose",
+        "default": true,
+        "extensions": ["./packages/pi-compact-at/src/index.ts"]
+      },
+      "team-console": {
+        "description": "Bridge that connects the session to a self-hosted Team Console hub",
+        "default": false,
+        "extensions": ["./packages/pi-team-console/src/bridge/index.ts"]
+      },
+      "discord-remote": {
+        "description": "Chat with and steer the session from Discord",
+        "default": false,
+        "extensions": ["./packages/discord-remote/extensions/index.ts"]
+      }
+    }
   }
 }
