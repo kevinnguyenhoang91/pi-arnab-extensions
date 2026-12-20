@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 import teamExtension from "../src/index.ts";
 import { TeamStore } from "../src/store.ts";
+import { hostContext } from "./omp-host.ts";
 
 test("team mutation and identity tools return focused payloads", async (t) => {
 	const root = await mkdtemp(join(tmpdir(), "pi-team-tool-results-"));
@@ -28,6 +29,7 @@ test("team mutation and identity tools return focused payloads", async (t) => {
 		},
 	} as unknown as ExtensionAPI;
 	const ctx = {
+		...hostContext(),
 		cwd: root,
 		hasUI: false,
 		model: { provider: "test-provider", id: "initial" },
@@ -139,9 +141,9 @@ test("team mutation and identity tools return focused payloads", async (t) => {
 
 	const ownEntry = listed.details.agents.find((agent: { is_self: boolean }) => agent.is_self);
 	assert.equal(ownEntry.model, "test-provider/initial");
-	const modelSelect = handlers.get("model_select");
-	assert.ok(modelSelect);
-	await modelSelect({ model: { provider: "other-provider", id: "selected" } }, ctx);
+	// OMP reports no model selection; the next turn (or the idle poll) notices the change.
+	Object.assign(ctx, { model: { provider: "other-provider", id: "selected" } });
+	await handlers.get("turn_start")!({ type: "turn_start", turnIndex: 0, timestamp: Date.now() }, ctx);
 	const byTeam = await tools.get("team_list_agents").execute("list-by-team", { teams: ["test"] });
 	assert.equal(byTeam.details.agents.length, 1);
 	assert.equal(byTeam.details.agents[0].model, "other-provider/selected");

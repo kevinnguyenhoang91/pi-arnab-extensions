@@ -2,9 +2,8 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { Type } from "@oh-my-pi/omptype/typebox";
 import { sendNativeNotification } from "pi-durable-inbox";
 
 import { TEAM_COMMANDS } from "./commands.ts";
@@ -24,11 +23,14 @@ const TEAM_NOTIFICATION_TYPE = "team-message-notification";
 /** The registered name, for scripts the agent runs (bash commands, jobs, watches inherit this process's environment). */
 const NAME_ENV = "PI_TEAM_AGENT";
 
+/** How often an idle session checks whether `/model` changed the model it reports to the team. */
+const MODEL_POLL_MS = 5_000;
+
 const NAME_OWNER_KEY = Symbol.for("pi-agentic-team.name-owner");
 
-// process.env is shared by everything in the Pi process, and Pi runs in-process subagent sessions with their
-// own copy of this extension: they start and stop while the agent's session is registered. So the variable has
-// an owner, the extension instance that set it, and only that instance may remove it.
+// process.env is shared by everything in the omp process, and one process can host several sessions, each with
+// its own copy of this extension. So the variable has an owner, the extension instance that set it, and only that
+// instance may remove it.
 
 /** Sets the variable to the agent's exact registered name; with no name, gives it up. */
 function claimName(owner: object, name: string | undefined): void {
@@ -47,26 +49,6 @@ function releaseName(owner: object): void {
 /** A value nobody here set (a leftover from outside the process) must not pass for this session's name. */
 function clearUnownedName(): void {
 	if (Reflect.get(globalThis, NAME_OWNER_KEY) === undefined) delete process.env[NAME_ENV];
-}
-
-interface TeamReloadBridge {
-	agentId: string;
-	instanceId: string;
-	delivered: string[];
-	sessionId: string;
-	root: string;
-}
-
-const TEAM_RELOAD_BRIDGE_KEY = Symbol.for("pi-agentic-team.reload-bridge");
-
-function takeTeamReloadBridge(): TeamReloadBridge | null {
-	const bridge = (Reflect.get(globalThis, TEAM_RELOAD_BRIDGE_KEY) ?? null) as TeamReloadBridge | null;
-	Reflect.deleteProperty(globalThis, TEAM_RELOAD_BRIDGE_KEY);
-	return bridge;
-}
-
-function storeTeamReloadBridge(bridge: TeamReloadBridge): void {
-	Reflect.set(globalThis, TEAM_RELOAD_BRIDGE_KEY, bridge);
 }
 
 interface TeamNotificationDetails {
@@ -113,6 +95,10 @@ export default function teamExtension(pi: ExtensionAPI) {
 	let selfName: string | undefined;
 	let inboxDelivery: InboxDelivery | undefined;
 	let modelWrites = Promise.resolve();
+	/** The model last written to this instance's registration. */
+	let reportedModel: string | undefined;
+	/** The session this extension speaks for; never set in a subagent. */
+	let boundSessionId: string | undefined;
 	let identitySession: { sessionId: string; failure?: { error: unknown } } | undefined;
 
 	function setSelfName(name: string | undefined): boolean {
@@ -143,10 +129,16 @@ export default function teamExtension(pi: ExtensionAPI) {
 			}));
 	});
 
-	function publishModel(agentId: string, instanceId: string, model: string | undefined): Promise<void> {
-		// Preserve selection order and ensure a delayed update cannot undo clearing on reload.
+	/** Reports the session's current model when it differs from what the registration says. */
+	function syncModel(ctx: ExtensionContext): Promise<void> {
+		const model = modelReference(ctx.model);
+		if (!selfAgentId || !selfInstanceId || model === reportedModel) return modelWrites;
+		reportedModel = model;
+		const agentId = selfAgentId;
+		const instanceId = selfInstanceId;
+		// Preserve selection order: a delayed write cannot undo a newer one.
 		modelWrites = modelWrites.then(() => store.updateModel(agentId, instanceId, model)).catch(() => {
-			// Optional metadata must not interrupt model selection, messaging, or reload.
+			// Optional metadata must not interrupt model selection or messaging.
 		});
 		return modelWrites;
 	}
@@ -155,10 +147,11 @@ export default function teamExtension(pi: ExtensionAPI) {
 		const details = message.details;
 		const sender = teamSenderLabel(details?.senderName ?? "Team message", details?.senderAlias);
 		const id = details?.messageId ? ` ${theme.fg("dim", `(${details.messageId})`)}` : "";
-		return new Text(`${theme.fg("accent", "[team]")} ${theme.fg("accent", sender)}${id}`, 0, 0);
+		const line = `${theme.fg("accent", "[team]")} ${theme.fg("accent", sender)}${id}`;
+		return { render: () => [line] };
 	});
 
-	async function startInboxDelivery(ctx: ExtensionContext, previouslyDelivered: Iterable<string> = []): Promise<void> {
+	async function startInboxDelivery(ctx: ExtensionContext): Promise<void> {
 		const agentId = requireSelf();
 		await inboxDelivery?.stop();
 		inboxDelivery = new InboxDelivery(
@@ -179,7 +172,14 @@ export default function teamExtension(pi: ExtensionAPI) {
 				if (ctx.hasUI) ctx.ui.notify(`Team inbox delivery error: ${error.message}`, "error");
 			},
 		);
-		await inboxDelivery.start(agentId, previouslyDelivered);
+		await inboxDelivery.start(agentId);
+	}
+
+	function adopt(registration: AgentRegistration, model: string | undefined): void {
+		selfAgentId = registration.agent_id;
+		selfInstanceId = registration.instance_id;
+		reportedModel = model;
+		setSelfName(registration.name);
 	}
 
 	function registrationInput(ctx: ExtensionContext, duties: string, name?: string, teams?: string[]): RegistrationInput {
@@ -196,14 +196,15 @@ export default function teamExtension(pi: ExtensionAPI) {
 	}
 
 	async function registerCurrent(ctx: ExtensionContext, duties: string, name?: string, teams?: string[]): Promise<AgentRegistration> {
+		if (ctx.agent.kind !== "main") {
+			throw new Error("subagents cannot join a team; only the main session can register");
+		}
 		const input = registrationInput(ctx, duties, name, teams);
 		const release = beginSessionTransition(input.sessionId);
 		if (!release) throw new Error("A registration or shutdown is already in progress for this session.");
 		try {
 			const registration = await store.register(input, selfAgentId);
-			selfAgentId = registration.agent_id;
-			selfInstanceId = registration.instance_id;
-			setSelfName(registration.name);
+			adopt(registration, input.model);
 			pi.appendEntry(REGISTRATION_ENTRY, { agent_id: registration.agent_id });
 			await startInboxDelivery(ctx);
 			publishIdentityChange();
@@ -274,34 +275,10 @@ export default function teamExtension(pi: ExtensionAPI) {
 		};
 	}
 
-	async function restoreCurrent(ctx: ExtensionContext, isReload: boolean): Promise<void> {
-		await inboxDelivery?.stop();
-		inboxDelivery = undefined;
-		selfAgentId = undefined;
-		selfInstanceId = undefined;
-		// A new session in this process (/new, /resume) must not keep the previous one's name. The old
-		// instance gave it up when it shut down; a registered session in this process keeps its own.
-		setSelfName(undefined);
+	/** Re-registers the session's saved team identity, if it has one. */
+	async function restoreCurrent(ctx: ExtensionContext): Promise<void> {
+		// A value inherited from outside this process must not pass for this session's name.
 		clearUnownedName();
-		const bridge = takeTeamReloadBridge();
-		const nextSessionId = ctx.sessionManager.getSessionId();
-		if (isReload && bridge?.sessionId === nextSessionId && bridge.root === ctx.cwd) {
-			selfAgentId = bridge.agentId;
-			selfInstanceId = bridge.instanceId;
-			// Read from the registry, not carried over the reload: the handoff written by an older version of
-			// this extension (the one being reloaded away from) has no name in it.
-			setSelfName(await store.getAgent(bridge.agentId).then((agent) => agent.name, () => undefined));
-			await startInboxDelivery(ctx, bridge.delivered);
-			await publishModel(bridge.agentId, bridge.instanceId, modelReference(ctx.model));
-			return;
-		}
-		if (bridge) {
-			try {
-				await store.deactivate(bridge.agentId, bridge.instanceId);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-			}
-		}
 		let restoredId: string | undefined;
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type !== "custom" || entry.customType !== REGISTRATION_ENTRY) continue;
@@ -312,23 +289,23 @@ export default function teamExtension(pi: ExtensionAPI) {
 		try {
 			const current = await store.getAgent(restoredId);
 			if (current.status === "active" && current.pid !== process.pid && (await isLive(current))) {
-				throw new Error("team registration is already active in another live Pi process");
+				throw new Error("team registration is already active in another live omp process");
 			}
-			const restored = await store.register(registrationInput(ctx, current.duties, current.name), restoredId);
-			selfAgentId = restored.agent_id;
-			selfInstanceId = restored.instance_id;
-			setSelfName(restored.name);
+			const input = registrationInput(ctx, current.duties, current.name);
+			adopt(await store.register(input, restoredId), input.model);
 			await startInboxDelivery(ctx);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
 	}
 
-	pi.on("session_start", async (event, ctx) => {
+	/** Starts speaking for the session `ctx` now shows: restores its saved registration and answers identity lookups. */
+	async function bindSession(ctx: ExtensionContext): Promise<void> {
 		const sessionId = ctx.sessionManager.getSessionId();
+		boundSessionId = sessionId;
 		identitySession = undefined;
 		try {
-			await restoreCurrent(ctx, event?.reason === "reload");
+			await restoreCurrent(ctx);
 		} catch (error) {
 			identitySession = { sessionId, failure: { error } };
 			throw error;
@@ -336,39 +313,51 @@ export default function teamExtension(pi: ExtensionAPI) {
 		identitySession = { sessionId };
 		// Another extension may have attempted reconciliation before this session finished starting.
 		publishIdentityChange();
-	});
+	}
 
-	pi.on("session_shutdown", async (event, ctx) => {
-		// Shutdown does not demote a live session to a solo one; it stops answering for that session.
+	/** Stops speaking for the bound session: its registration goes inactive and its inbox is no longer delivered. */
+	async function releaseSession(): Promise<void> {
+		// Release does not demote a live session to a solo one; it stops answering for that session.
 		identitySession = undefined;
-		if (event?.reason === "reload" && selfAgentId && selfInstanceId) {
-			await inboxDelivery?.stop({ preserveDelivered: true });
-			storeTeamReloadBridge({
-				agentId: selfAgentId,
-				instanceId: selfInstanceId,
-				delivered: [...(inboxDelivery?.snapshotDelivered() ?? [])],
-				sessionId: ctx.sessionManager.getSessionId(),
-				root: ctx.cwd,
-			});
-			const clearedModel = publishModel(selfAgentId, selfInstanceId, undefined);
-			inboxDelivery = undefined;
-			selfAgentId = undefined;
-			selfInstanceId = undefined;
-			setSelfName(undefined);
-			await clearedModel;
-			return;
-		}
+		boundSessionId = undefined;
 		await inboxDelivery?.stop();
 		inboxDelivery = undefined;
-		if (selfAgentId && selfInstanceId) await store.deactivate(selfAgentId, selfInstanceId);
+		const agentId = selfAgentId;
+		const instanceId = selfInstanceId;
 		selfAgentId = undefined;
 		selfInstanceId = undefined;
+		reportedModel = undefined;
+		// The next session in this process (/new, /resume, a fork) must not keep this one's name.
 		setSelfName(undefined);
+		if (agentId && instanceId) await store.deactivate(agentId, instanceId);
+	}
+
+	/** After /new, /resume or a fork, the old session leaves the team and the new one restores its own registration.
+	 * A switch back to the same session (a session reload) keeps everything running. */
+	async function followSession(ctx: ExtensionContext): Promise<void> {
+		if (ctx.agent.kind !== "main" || ctx.sessionManager.getSessionId() === boundSessionId) return;
+		try {
+			await releaseSession();
+		} finally {
+			await bindSession(ctx);
+		}
+	}
+
+	// Subagents run their own copy of this extension in their own sessions; the team identity, the inbox and the
+	// registered name belong to the main session, so a subagent binds nothing.
+	pi.on("session_start", async (_event, ctx) => {
+		if (ctx.agent.kind !== "main") return;
+		// An idle `/model` change fires no event; poll so the roster and Console stay current.
+		ctx.setInterval(() => void syncModel(ctx), MODEL_POLL_MS);
+		await bindSession(ctx);
 	});
 
-	pi.on("model_select", async (event) => {
-		if (selfAgentId && selfInstanceId) await publishModel(selfAgentId, selfInstanceId, modelReference(event.model));
-	});
+	pi.on("session_switch", (_event, ctx) => followSession(ctx));
+	pi.on("session_branch", (_event, ctx) => followSession(ctx));
+	pi.on("session_shutdown", () => releaseSession());
+
+	pi.on("turn_start", (_event, ctx) => syncModel(ctx));
+	pi.on("agent_end", (_event, ctx) => syncModel(ctx));
 
 	async function recordReceipt(messageId: string | undefined): Promise<void> {
 		if (!selfAgentId || !messageId) return;
@@ -452,10 +441,8 @@ export default function teamExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "team_register",
 		label: "Register team agent",
-		description: "Register this Pi session as a team agent when the human asks. Duties describe its role. Optional teams are a full replacement membership list; omit teams to remain unassigned or preserve existing memberships.",
-		promptSnippet: "Register this session as a team agent",
-		promptGuidelines: ["Use team_register only when the human asks this session to join an agent team."],
-		executionMode: "sequential",
+		description: "Register this session as a team agent, only when the human asks this session to join an agent team. Duties describe its role. Optional teams are a full replacement membership list; omit teams to remain unassigned or preserve existing memberships.",
+		approval: "write",
 		parameters: Type.Object({
 			duties: Type.String({ description: "This agent's responsibilities" }),
 			teams: Type.Optional(Type.Array(Type.String({ description: "Team slug: lowercase letters, digits, underscores, and hyphens" }), {
@@ -473,8 +460,7 @@ export default function teamExtension(pi: ExtensionAPI) {
 		name: "team_update",
 		label: "Update team registration",
 		description: "Update this agent's own name, duties, or team memberships without re-registering. At least one property is required; omitted properties are preserved. Teams are a full replacement list: omit teams to preserve memberships or use [] to clear them. Identity and instance IDs remain unchanged.",
-		promptSnippet: "Update this agent's name, duties, or team memberships",
-		executionMode: "sequential",
+		approval: "write",
 		parameters: Type.Object({
 			name: Type.Optional(Type.String({ description: "New human-friendly agent name" })),
 			duties: Type.Optional(Type.String({ description: "New responsibilities text" })),
@@ -496,7 +482,7 @@ export default function teamExtension(pi: ExtensionAPI) {
 		name: "team_get_self_uuid",
 		label: "Get team UUID",
 		description: "Return this registered team agent's persistent UUID.",
-		promptSnippet: "Get this agent's team UUID",
+		approval: "read",
 		parameters: Type.Object({}),
 		async execute() {
 			return toolResult({ agent_id: requireSelf() });
@@ -507,6 +493,7 @@ export default function teamExtension(pi: ExtensionAPI) {
 		name: "team_get_self",
 		label: "Get team identity",
 		description: "Return this agent's team registration, instance identity, and liveness.",
+		approval: "read",
 		parameters: Type.Object({}),
 		async execute() {
 			const registration = await withLiveness(await store.getAgent(requireSelf()));
@@ -521,10 +508,8 @@ export default function teamExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "team_search_agents",
 		label: "Search team agents",
-		description: "Find active team registrations by a case-insensitive JavaScript regular expression, tested separately against the registered name, Console alias when available, and agent UUID. Users can edit aliases in the Console, and aliases may change more often than registered names. Use | to search for alternatives. Returns matching fields, team tags when present, and UUIDs for addressing. A match for the calling agent includes is_self: true. Use team_list_agents instead for roster, liveness, model, or inactive/archived details.",
-		promptSnippet: "Find teammates and their UUIDs by regex on name, Console alias, or UUID",
-		promptGuidelines: ["Prefer team_search_agents for targeted lookup. If results are ambiguous, refine the pattern rather than guessing a recipient."],
-		executionMode: "sequential",
+		description: "Find active team registrations by a case-insensitive JavaScript regular expression, tested separately against the registered name, Console alias when available, and agent UUID. Users can edit aliases in the Console, and aliases may change more often than registered names. Use | to search for alternatives. Returns matching fields, team tags when present, and UUIDs for addressing. A match for the calling agent includes is_self: true. Prefer this for targeted lookup; if results are ambiguous, refine the pattern rather than guessing a recipient. Use team_list_agents instead for roster, liveness, model, or inactive/archived details.",
+		approval: "read",
 		parameters: Type.Object({
 			pattern: Type.String({ minLength: 1, maxLength: MAX_SEARCH_PATTERN, description: "Regular expression source without /.../ delimiters, for example ^research|release. Case-insensitive, Unicode-aware." }),
 			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_SEARCH_LIMIT, description: `Maximum results (default ${DEFAULT_SEARCH_LIMIT}). A truncated result means there were more matches.` })),
@@ -547,7 +532,7 @@ export default function teamExtension(pi: ExtensionAPI) {
 		name: "team_list_agents",
 		label: "List team agents",
 		description: "Browse the team roster, mark this session's entry, and distinguish live, stale, inactive, and archived entries. Includes Console aliases when available and reported provider/model-id for live agents. Optionally list only the members of the given teams (any of them). Use team_search_agents for finding particular agents by name, alias, or UUID.",
-		promptSnippet: "Browse the team roster, optionally by team, including liveness and model information",
+		approval: "read",
 		parameters: Type.Object({
 			teams: Type.Optional(Type.Array(Type.String({ description: "Team slug" }), {
 				description: "Only agents in any of these teams. Omit to list every agent. An empty list is invalid.",
@@ -579,7 +564,7 @@ export default function teamExtension(pi: ExtensionAPI) {
 		name: "team_delete_member",
 		label: "Delete team member",
 		description: "Archive a team registration without deleting inbox messages. Active deletion requires confirm=true.",
-		executionMode: "sequential",
+		approval: "write",
 		parameters: Type.Object({
 			agent_id: Type.String({ description: "Persistent team agent UUID" }),
 			confirm: Type.Optional(Type.Boolean({ description: "Required when deleting an active member" })),
@@ -605,12 +590,8 @@ export default function teamExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "team_send_message",
 		label: "Send team message",
-		description: "Persist a direct message for another active team agent and deliver a custom notification that steers a busy session or starts an idle follow-up turn without entering terminal input. Defaults to inline delivery; use reference delivery for sensitive content.",
-		promptSnippet: "Send a durable direct message to another team agent",
-		promptGuidelines: [
-			"When a response to a direct team message is requested or useful, use team_reply with reply_to instead of addressing a new message manually.",
-			"A normal assistant response is not delivered to the originating agent. Receipt alone does not require an acknowledgment.",
-		],
+		description: "Persist a direct message for another active team agent and deliver a custom notification that steers a busy session or starts an idle follow-up turn without entering terminal input. Defaults to inline delivery; use reference delivery for sensitive content. When a response to a direct team message is requested or useful, use team_reply with reply_to instead of addressing a new message manually. A normal assistant response is not delivered to the originating agent. Receipt alone does not require an acknowledgment.",
+		approval: "write",
 		parameters: Type.Object({
 			to: Type.String({ description: "Recipient team agent UUID" }),
 			text: Type.String({ description: "Message body" }),
@@ -628,13 +609,8 @@ export default function teamExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "team_broadcast",
 		label: "Broadcast to team agents",
-		description: "Persist one direct inbox message per selected active agent and deliver native busy/idle notifications. The audience must be said: agents (a list of team agent ids), teams (a list of team names), both (their union), or all: true for every active agent, including unassigned ones; with none of them the call is refused, so a forgotten parameter cannot reach everyone. all: true cannot be combined with the others. Sender is excluded, duplicate recipients are deduplicated, and inactive agents are skipped and counted. Supports inline or reference delivery.",
-		promptSnippet: "Broadcast a durable message to chosen agents, teams, or (all: true) every active agent",
-		promptGuidelines: [
-			"Use team_broadcast only for an intentional group notification, and name the audience: agents, teams, or all: true. Use all: true only when everyone really needs it. Replies should use team_reply to the sender, never an automatic rebroadcast.",
-			"Receipt alone does not require an acknowledgment; do not generate automatic acknowledgments or broadcast-reply storms.",
-		],
-		executionMode: "sequential",
+		description: "Persist one direct inbox message per selected active agent and deliver native busy/idle notifications. Use only for an intentional group notification. The audience must be said: agents (a list of team agent ids), teams (a list of team names), both (their union), or all: true for every active agent, including unassigned ones; with none of them the call is refused, so a forgotten parameter cannot reach everyone. Use all: true only when everyone really needs it; it cannot be combined with the others. Sender is excluded, duplicate recipients are deduplicated, and inactive agents are skipped and counted. Supports inline or reference delivery. Replies should use team_reply to the sender, never an automatic rebroadcast. Receipt alone does not require an acknowledgment; do not generate automatic acknowledgments or broadcast-reply storms.",
+		approval: "write",
 		parameters: Type.Object({
 			agents: Type.Optional(Type.Array(Type.String({ description: "Team agent UUID" }), {
 				description: "Agents to send to, by team agent id. Combines with teams (union). An empty list is invalid.",
@@ -697,12 +673,8 @@ export default function teamExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "team_reply",
 		label: "Reply to team message",
-		description: "Reply to a direct team message addressed to this agent, including a broadcast delivery. Resolves the original sender automatically and preserves reply threading; unknown and other agents' messages are rejected. Supports inline or reference delivery.",
-		promptSnippet: "Reply to a direct team message with automatic recipient and threading",
-		promptGuidelines: [
-			"When a response to a direct team message is requested or useful, use team_reply with reply_to. A normal assistant response is not delivered to the originating agent.",
-			"Receipt alone does not require an acknowledgment. Watch notifications are not direct-reply requests.",
-		],
+		description: "Reply to a direct team message addressed to this agent, including a broadcast delivery. Resolves the original sender automatically and preserves reply threading; unknown and other agents' messages are rejected. Supports inline or reference delivery. Use it when a response to a direct team message is requested or useful: a normal assistant response is not delivered to the originating agent. Receipt alone does not require an acknowledgment. Watch notifications are not direct-reply requests.",
+		approval: "write",
 		parameters: Type.Object({
 			reply_to: Type.String({ description: "Direct message UUID addressed to this agent" }),
 			text: Type.String({ description: "Reply body" }),
@@ -744,7 +716,7 @@ export default function teamExtension(pi: ExtensionAPI) {
 		name: "team_read_messages",
 		label: "Read team messages",
 		description: "Read this agent's direct inbox, including broadcast deliveries. Includes the sender UUID, registered name when known, and Console alias when available. Reading messages automatically records read receipts.",
-		promptSnippet: "Read direct team messages with automatic read receipts",
+		approval: "write",
 		parameters: Type.Object({
 			message_id: Type.Optional(Type.String({ description: "Read one direct message from this agent's inbox" })),
 			since: Type.Optional(Type.String({ description: "Return messages after this ISO timestamp" })),
@@ -774,6 +746,7 @@ export default function teamExtension(pi: ExtensionAPI) {
 		name: "team_message_status",
 		label: "Check team message read status",
 		description: "Optionally check whether a direct message sent by this agent has been read. Does not notify or wake anyone.",
+		approval: "read",
 		parameters: Type.Object({
 			message_id: Type.String({ description: "Direct message UUID returned by team_send_message, team_reply, or an individual team_broadcast delivery" }),
 		}),

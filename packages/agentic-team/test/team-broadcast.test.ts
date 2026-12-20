@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 import teamExtension from "../src/index.ts";
 import { TeamStore } from "../src/store.ts";
+import { hostContext } from "./omp-host.ts";
 
 test("team_broadcast resolves team unions and all active agents with durable delivery", async (t) => {
 	const root = await mkdtemp(join(tmpdir(), "pi-team-broadcast-"));
@@ -30,6 +31,7 @@ test("team_broadcast resolves team unions and all active agents with durable del
 	const tools = new Map<string, any>();
 	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
 	const ctx = {
+		...hostContext(),
 		cwd: root,
 		hasUI: false,
 		sessionManager: {
@@ -70,7 +72,7 @@ test("team_broadcast resolves team unions and all active agents with durable del
 	const broadcast = tools.get("team_broadcast");
 	assert.ok(broadcast);
 	assert.equal(tools.has("team_post_channel"), false, "legacy channel posting API is removed");
-	assert.equal(Object.hasOwn(tools.get("team_read_messages").parameters.properties, "channel"), false);
+	assert.equal(Object.hasOwn(tools.get("team_read_messages").parameters.toJsonSchema().properties, "channel"), false);
 	const devResult = (await broadcast.execute("call-dev", {
 		teams: ["dev"],
 		text: "Dev inline broadcast",

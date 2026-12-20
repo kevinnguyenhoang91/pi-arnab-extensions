@@ -6,12 +6,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 
-import { createEventBus, type ExtensionAPI, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 
 import { consoleAgentSocket, TEAM_ALIAS_PATH, type AliasIdentity } from "../src/console-alias-protocol.ts";
 import type { Identity, ResolveIdentityRequest } from "../src/identity-events.ts";
 import teamExtension from "../src/index.ts";
 import { TeamStore } from "../src/store.ts";
+import { createEventBus, hostContext } from "./omp-host.ts";
 
 const SESSION = "identity-fixture-session";
 const OTHER_SESSION = "separate-fixture-session";
@@ -42,27 +43,35 @@ async function fixture(t: TestContext) {
 		return responses[0];
 	};
 	const changes: { sessionId: string; result: ReturnType<typeof resolve> }[] = [];
-	bus.on("pi-agentic-team:identity-changed:v1", (event) => {
+	bus.on("pi-agentic-team:identity-changed:v1", (event: unknown) => {
 		const { sessionId } = event as { sessionId: string };
 		changes.push({ sessionId, result: resolve(sessionId) });
 	});
 	function startable(sessionId = SESSION, entries: unknown[] = []) {
 		const lifecycle = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
 		const tools = new Map<string, ToolDefinition>();
+		const session = { id: sessionId, entries };
 		const ctx = {
-			cwd: dir, hasUI: false, sessionManager: { getSessionId: () => sessionId, getBranch: () => entries },
+			...hostContext(), cwd: dir, hasUI: false,
+			sessionManager: { getSessionId: () => session.id, getBranch: () => session.entries },
 		} as unknown as Parameters<ToolDefinition["execute"]>[4];
 		teamExtension({
 			events: bus,
 			registerMessageRenderer() {}, registerCommand() {}, sendMessage() {},
 			registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); },
-			appendEntry(customType: string, data: unknown) { entries.push({ type: "custom", customType, data }); },
+			appendEntry(customType: string, data: unknown) { session.entries.push({ type: "custom", customType, data }); },
 			on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) { lifecycle.set(event, handler); },
 		} as unknown as ExtensionAPI);
-		const shutdown = (reason: string) => lifecycle.get("session_shutdown")!({ reason }, ctx);
-		shutdowns.push(() => shutdown("quit"));
+		const shutdown = () => lifecycle.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+		shutdowns.push(shutdown);
 		return {
-			entries, start: (reason: string) => lifecycle.get("session_start")!({ reason }, ctx), shutdown,
+			entries, start: () => lifecycle.get("session_start")!({ type: "session_start" }, ctx), shutdown,
+			/** /new, /resume or a fork: the same runtime now shows another session (or, for a session reload, the same one). */
+			switchTo: (id: string, switchedEntries: unknown[]) => {
+				session.id = id;
+				session.entries = switchedEntries;
+				return lifecycle.get("session_switch")!({ type: "session_switch", reason: "resume", previousSessionFile: undefined }, ctx);
+			},
 			tool: async (name: string, params: Record<string, unknown>) =>
 				(await tools.get(name)!.execute("fixture", params, undefined, undefined, ctx)).details,
 		};
@@ -81,7 +90,7 @@ test("resolver answers synchronously only for its session; projects requested ag
 	const f = await fixture(t);
 	const pi = f.startable();
 	assert.equal(f.resolve(SESSION), undefined, "not started yet");
-	await pi.start("startup");
+	await pi.start();
 	assert.equal(f.resolve(OTHER_SESSION), undefined);
 	assert.ok(f.resolve(SESSION) instanceof Promise, "respond receives the promise during emit()");
 	assert.deepEqual(await f.resolve(SESSION), { self: null, agents: [] });
@@ -134,26 +143,38 @@ test("resolver answers synchronously only for its session; projects requested ag
 	assert.deepEqual(f.changes.slice(before).map(({ sessionId }) => sessionId), [SESSION, SESSION]);
 });
 
-test("identity is restored on reload and resume but does not follow a stale instance or another session", async (t) => {
+test("identity follows session switches and restarts but does not follow a stale instance or another session", async (t) => {
 	const f = await fixture(t);
 	const initial = f.startable();
-	await initial.start("startup");
+	await initial.start();
 	const { agent_id: id } = await initial.tool("team_register", { name: "Restored", duties: "Test" }) as { agent_id: string };
 	const initialInstance = (await f.store.getAgent(id)).instance_id;
-	await initial.shutdown("reload");
-	assert.equal(f.resolve(SESSION), undefined, "old generation no longer answers");
-	const reloaded = f.startable(SESSION, initial.entries);
-	await reloaded.start("reload");
+	const changesBefore = f.changes.length;
+	await initial.switchTo(SESSION, initial.entries);
+	assert.equal(f.changes.length, changesBefore, "a session reload changes nothing");
+	assert.deepEqual(await f.resolve(SESSION), { self: identity(id, "Restored"), agents: [] });
+	assert.equal((await f.store.getAgent(id)).instance_id, initialInstance, "a session reload keeps the registration");
+
+	await initial.switchTo(OTHER_SESSION, []);
+	assert.equal(f.resolve(SESSION), undefined, "the session switched away from no longer answers");
+	assert.deepEqual(await f.changes.at(-1)?.result, { self: null, agents: [] }, "the new session announces itself");
+	assert.equal(f.changes.at(-1)?.sessionId, OTHER_SESSION);
+	assert.equal((await f.store.getAgent(id)).status, "inactive");
+	await initial.switchTo(SESSION, initial.entries);
+	assert.equal(f.resolve(OTHER_SESSION), undefined);
+	assert.deepEqual(await f.changes.at(-1)?.result, { self: identity(id, "Restored"), agents: [] }, "switching back restores it");
+	const switchedInstance = (await f.store.getAgent(id)).instance_id;
+	assert.notEqual(switchedInstance, initialInstance);
+
+	await initial.shutdown();
+	assert.equal(f.resolve(SESSION), undefined, "a shut down runtime no longer answers");
+	const restarted = f.startable(SESSION, initial.entries);
+	await restarted.start();
 	assert.deepEqual(await f.changes.at(-1)?.result, { self: identity(id, "Restored"), agents: [] });
-	assert.equal((await f.store.getAgent(id)).instance_id, initialInstance, "reload adopts rather than re-registers");
-	await reloaded.shutdown("resume");
-	const resumed = f.startable(SESSION, initial.entries);
-	await resumed.start("resume");
-	assert.deepEqual(await f.changes.at(-1)?.result, { self: identity(id, "Restored"), agents: [] });
-	assert.notEqual((await f.store.getAgent(id)).instance_id, initialInstance);
+	assert.notEqual((await f.store.getAgent(id)).instance_id, switchedInstance);
 
 	const other = f.startable(OTHER_SESSION);
-	await other.start("new");
+	await other.start();
 	assert.deepEqual(await f.resolve(OTHER_SESSION), { self: null, agents: [] });
 	await f.registerPeer("New instance", SESSION, id);
 	assert.deepEqual(await f.resolve(SESSION, [id]), { self: null, agents: [identity(id, "New instance")] });
@@ -168,11 +189,11 @@ test("registry failures reject the response rather than masquerading as missing 
 	const activePath = join(f.store.root, "agents", `${corrupt.agent_id}.json`);
 	await writeFile(activePath, "{");
 	const pi = f.startable();
-	await pi.start("startup");
+	await pi.start();
 	await assert.rejects(f.resolve(SESSION, [corrupt.agent_id])!, SyntaxError);
 
 	const failed = f.startable(OTHER_SESSION, [{ type: "custom", customType: ENTRY, data: { agent_id: corrupt.agent_id } }]);
-	await assert.rejects(failed.start("resume"), SyntaxError);
+	await assert.rejects(failed.start(), SyntaxError);
 	await assert.rejects(f.resolve(OTHER_SESSION)!, SyntaxError);
 
 	const { agent_id: self } = await pi.tool("team_register", { name: "Caller", duties: "Test" }) as { agent_id: string };

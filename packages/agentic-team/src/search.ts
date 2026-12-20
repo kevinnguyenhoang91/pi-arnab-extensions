@@ -20,7 +20,7 @@ interface SearchMatch {
 
 type WorkerResult = { matches: SearchMatch[]; truncated: boolean } | { invalid: true };
 
-/** Run the regular expression off the Pi event loop. Even short patterns can take exponential time. */
+/** Run the regular expression off the omp event loop. Even short patterns can take exponential time. */
 export async function searchAgents(agents: readonly SearchableAgent[], pattern: string, limit = DEFAULT_SEARCH_LIMIT, signal?: AbortSignal) {
 	if (typeof pattern !== "string" || !pattern.length || pattern.length > MAX_SEARCH_PATTERN) {
 		throw new Error(`pattern must be a nonempty regular expression of at most ${MAX_SEARCH_PATTERN} characters`);

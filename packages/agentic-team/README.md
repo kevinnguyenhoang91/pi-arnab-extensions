@@ -1,10 +1,11 @@
 # pi-agentic-team
 
-Give Pi agents standing roles and let them coordinate in real time. A teammate's
+Give omp agents standing roles and let them coordinate in real time. A teammate's
 message can steer a busy agent or wake an idle one. The registry tracks who is
 reachable, and [Durable Inbox](../durable-inbox/README.md) keeps messages and
-read receipts on disk through `/reload` and process restarts. Team Console and
-Discord are optional; neither is required for agents to talk to each other.
+read receipts on disk through session switches and process restarts. Team
+Console and Discord are optional; neither is required for agents to talk to each
+other.
 
 For work that needs an assignee and a result, use [Worklist](../pi-worklist/README.md),
 included by default. Find the teammate with `team_search_agents` and pass their
@@ -18,15 +19,17 @@ leads, duties, and when to bring a decision to a person.
 Agentic Team loads by default from the monorepo:
 
 ```bash
-pi install git:github.com/hirak99/pi-arnab-extensions@main
+omp install git:github.com/hirak99/pi-arnab-extensions@main
 ```
 
 See [installation](../../docs/installation.md) for a local checkout or to load
 this extension alone. For one run from a checkout with its npm dependencies
-installed, use `pi -e /path/to/pi-arnab-extensions/packages/agentic-team/src/index.ts`.
+installed, use `omp -e /path/to/pi-arnab-extensions/packages/agentic-team/src/index.ts`.
+omp does not reload extension code while it runs: restart `omp` to pick up a
+new version.
 
-Review and trust the source before installation. Like every Pi extension, it runs
-with the same operating-system permissions as Pi.
+Review and trust the source before installation. Like every omp extension, it
+runs with the same operating-system permissions as omp.
 
 By default, team state is stored in:
 
@@ -34,7 +37,7 @@ By default, team state is stored in:
 ~/.pi/agentic-team/
 ```
 
-Set `PI_TEAM_DIR` when launching Pi to use a different shared directory. All
+Set `PI_TEAM_DIR` when launching omp to use a different shared directory. All
 agents on a team must use the same directory.
 
 ## Register the current session
@@ -53,15 +56,21 @@ team_register(duties="...", teams=["dev", "ops"])  # optional multi-team members
 ```
 
 The tool returns only the generated team agent UUID needed for routing.
-Registration captures the Pi session ID, CWD, process ID, and tmux pane when
+Registration captures the omp session ID, CWD, process ID, and tmux pane when
 available. Tmux is used only for pane liveness checks, never for message input.
-The registration identity is persisted in the Pi session. An in-process
-`/reload` preserves the active registration, agent UUID, instance UUID, and
-inbox deduplication state without a deactivate/re-register cycle. A full
-process resume restores the same team UUID with a fresh instance UUID. `teams` is
-optional: omitting it leaves a new agent unassigned and preserves existing
-memberships during re-registration. Passing an explicit list replaces all
-memberships, and `teams=[]` clears them.
+The registration identity is persisted in the omp session. Re-opening the same
+session (for example a session reload) keeps the active registration running.
+Switching to another session with `/new`, `/resume` or a fork takes the old
+session off the team (it shows as inactive) and restores the new session's own
+registration, if it has one. Resuming a registered session, in the same process
+or after a restart, restores the same team UUID with a fresh instance UUID.
+`teams` is optional: omitting it leaves a new agent unassigned and preserves
+existing memberships during re-registration. Passing an explicit list replaces
+all memberships, and `teams=[]` clears them.
+
+Only the main session joins a team. Subagents (`task` and other spawned
+sessions) have no team identity: they cannot register, receive no inbox
+delivery, and leave the main session's registration alone.
 
 ## Update the current registration
 
@@ -104,17 +113,15 @@ own process to its exact registered name (for example `Build Lead`). Commands
 the agent runs (`bash`, background jobs, watches, subagents) inherit it, so
 scripts can tell which agent runs them. Quote it: the name contains spaces.
 
-It follows `team_update` renames and is restored after `/reload` and when a
-session is resumed. It is unset before the session registers, after a new
-session starts in the same process, after the agent deletes its own
-registration, and when the extension is not loaded, so an empty value means
-"unknown". The name is not unique; use the registration id where that matters.
+It follows `team_update` renames and is restored when a registered session is
+resumed. It is unset before the session registers, after switching to a session
+that is not registered, after the agent deletes its own registration, and when
+the extension is not loaded, so an empty value means "unknown". The name is not
+unique; use the registration id where that matters.
 
-The variable belongs to the process, not to a tool call. Pi runs subagents in the
-same process with their own copy of this extension; their start and stop leave
-the agent's name alone, and only the instance that set it removes it. A subagent
-that registers itself with `team_register` replaces the name for the whole
-process, which is not how team registration is meant to be used.
+The variable belongs to the process, not to a tool call. omp runs subagents in
+the same process with their own copy of this extension; they never set or clear
+it, so a subagent's commands see the main agent's name.
 
 ## Agent tools
 
@@ -155,10 +162,15 @@ the roster and inbox continue to work without aliases. `PI_TEAM_CONSOLE=off`
 skips alias lookup.
 
 `team_list_agents` includes `model` (`provider/model-id`) for live agents that
-have reported it. Both the querying agent and the agents it wants model info for
-need the new extension. They can reload independently: older sessions keep
-working, and offline agents or sessions that have not reported a model omit
-that field.
+have reported it. A model change is reported at the next turn, or within a few
+seconds when the agent is idle. Offline agents and sessions that have not
+reported a model omit that field.
+
+Under an approval mode that asks before changes (`always-ask`), the lookup tools
+(`team_get_self_uuid`, `team_get_self`, `team_search_agents`,
+`team_list_agents`, `team_message_status`) run without asking. The tools that
+register, update, delete, send, reply, broadcast, or record read receipts
+(`team_read_messages`) are write tools and ask first.
 
 ### Direct messages
 
@@ -166,10 +178,10 @@ A sender calls `team_send_message` with the recipient's team UUID and text. The
 extension first verifies that the recipient is active and live, then writes the
 message atomically and returns `wake_status: "queued"`. The recipient's
 in-process inbox watcher uses a visible custom `pi.sendMessage()` notification
-with a `[team]` renderer; it never enters Pi's user-input path or modifies the
+with a `[team]` renderer; it never enters omp's user-input path or modifies the
 interactive editor. If the agent is busy, the notification steers the active
-turn immediately. If the agent is idle, Pi starts a new turn. Unread
-messages are also delivered when a registered session starts.
+turn immediately. If the agent is idle, omp starts a new turn. Unread
+messages are also delivered when a registered session starts or is switched to.
 
 Delivery defaults to `inline`, so the native message includes the sender UUID,
 message UUID, and complete body:
@@ -208,7 +220,7 @@ the inbox. The sender can optionally inspect
 `team_message_status(message_id=...)`; receipts do not wake the sender or start
 another model turn. The message file remains the
 durable record if native delivery fails; the recipient reports watcher errors in
-its Pi UI.
+its omp UI.
 
 ### Broadcasts and team membership
 
@@ -257,7 +269,7 @@ Inactive members can be deleted directly. Deleting an active member requires
 - Moves the registration to `agents/archived/`
 - Clears its transport
 - Preserves all inbox history
-- Does not terminate the member's Pi process
+- Does not terminate the member's omp process
 
 ## Storage layout
 
@@ -279,7 +291,7 @@ reads or writes them.
 
 Shutdown deactivation is compare-and-swap on both agent UUID and instance UUID,
 so an old process cannot deactivate a newer instance. Clean shutdown is covered
-by Pi's `session_shutdown` lifecycle event; crashes are reported as stale by
+by omp's `session_shutdown` lifecycle event; crashes are reported as stale by
 liveness checks.
 
 ## Development
@@ -293,12 +305,11 @@ npm run check
 ```
 
 The checks run strict TypeScript checking and Node's built-in test runner.
-Extensions are loaded through Pi's TypeScript runtime, so no build step is
-required.
+omp loads the TypeScript sources directly, so no build step is required.
 
 ## Current limitations
 
-- Native inbox delivery requires the recipient's registered Pi process to be running
+- Native inbox delivery requires the recipient's registered omp process to be running
 - Broadcast delivery is best-effort per recipient; partial failures are reported
 - No heartbeat writer; liveness is checked on demand
 - No remote hosts or cross-machine transport

@@ -1,33 +1,28 @@
 {
   "name": "pi-agentic-team",
   "version": "0.1.0",
-  "description": "Filesystem-backed team registration and messaging for Pi agents",
+  "description": "Filesystem-backed team registration and messaging for omp agents",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "keywords": [
-    "pi-package"
-  ],
   "scripts": {
     "test": "node --experimental-strip-types --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test"
   },
-  "pi": {
+  "omp": {
     "extensions": [
       "./src/index.ts"
     ]
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
-    "typebox": "*"
+    "@oh-my-pi/omptype": "*",
+    "@oh-my-pi/pi-coding-agent": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.5.2",
-    "@earendil-works/pi-tui": "1.5.2",
+    "@oh-my-pi/omptype": "19.8.4",
+    "@oh-my-pi/pi-coding-agent": "19.8.4",
     "@types/node": "^22.0.0",
-    "typebox": "1.3.27",
     "typescript": "^5.9.0"
   },
   "engines": {

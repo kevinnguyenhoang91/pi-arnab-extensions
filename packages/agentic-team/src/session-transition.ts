@@ -5,8 +5,8 @@ export function sessionTransitionInProgress(sessionId: string): boolean {
 	return held instanceof Map && held.has(sessionId);
 }
 
-/** Serialize registration and shutdown for one Pi session in this process.
- * Share the guard across extension loaders and reload generations. */
+/** Serialize registration and shutdown for one session in this process.
+ * Share the guard across extensions (the Team Console bridge uses it too). */
 export function beginSessionTransition(sessionId: string): (() => void) | undefined {
 	const current: unknown = Reflect.get(globalThis, KEY);
 	const held: Map<string, symbol> = current instanceof Map ? current : new Map();

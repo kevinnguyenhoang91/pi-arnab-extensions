@@ -1,4 +1,4 @@
-// Plain ES module so the worker runs without Pi's TypeScript loader.
+// Plain ES module so the worker runs without a TypeScript loader.
 import { parentPort, workerData } from "node:worker_threads";
 
 const { pattern, limit, agents } = workerData;

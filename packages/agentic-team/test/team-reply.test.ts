@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 import teamExtension from "../src/index.ts";
 import { TeamStore } from "../src/store.ts";
+import { hostContext } from "./omp-host.ts";
 
 test("team_reply routes direct replies with threading, validation, and delivery choices", async (t) => {
 	const root = await mkdtemp(join(tmpdir(), "pi-team-reply-"));
@@ -26,6 +27,7 @@ test("team_reply routes direct replies with threading, validation, and delivery 
 	const tools = new Map<string, any>();
 	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
 	const ctx = {
+		...hostContext(),
 		cwd: root,
 		hasUI: false,
 		sessionManager: {
@@ -70,9 +72,9 @@ test("team_reply routes direct replies with threading, validation, and delivery 
 	});
 	const replyTool = tools.get("team_reply");
 	assert.ok(replyTool);
-	assert.ok(replyTool.promptGuidelines.some((line: string) => line.includes("normal assistant response is not delivered")));
-	assert.ok(tools.get("team_reply").promptGuidelines.some((line: string) => line.includes("Receipt alone does not require")));
-	assert.ok(tools.get("team_send_message").promptGuidelines.some((line: string) => line.includes("use team_reply")));
+	assert.match(replyTool.description, /normal assistant response is not delivered/);
+	assert.match(replyTool.description, /Receipt alone does not require/);
+	assert.match(tools.get("team_send_message").description, /use team_reply/);
 
 	const inline = await replyTool.execute("call-1", {
 		reply_to: original.metadata.id,

@@ -55,9 +55,8 @@ export class InboxDelivery<Sender extends SenderIdentity = SenderIdentity> {
 		this.onError = onError;
 	}
 
-	async start(recipient: string, previouslyDelivered: Iterable<string> = []): Promise<void> {
+	async start(recipient: string): Promise<void> {
 		await this.stop();
-		for (const messageId of previouslyDelivered) this.delivered.add(messageId);
 		const generation = ++this.generation;
 		this.recipient = recipient;
 		const directory = join(this.store.root, "inboxes", recipient);
@@ -70,18 +69,13 @@ export class InboxDelivery<Sender extends SenderIdentity = SenderIdentity> {
 		await this.scan(generation);
 	}
 
-	async stop(options: { preserveDelivered?: boolean } = {}): Promise<void> {
+	async stop(): Promise<void> {
 		++this.generation;
 		this.watcher?.close();
 		this.watcher = undefined;
 		this.recipient = undefined;
 		await this.queue;
-		if (!options.preserveDelivered) this.delivered.clear();
-	}
-
-	/** IDs whose native delivery completed before a preserved reload handoff. */
-	snapshotDelivered(): Set<string> {
-		return new Set(this.delivered);
+		this.delivered.clear();
 	}
 
 	async flush(): Promise<void> {

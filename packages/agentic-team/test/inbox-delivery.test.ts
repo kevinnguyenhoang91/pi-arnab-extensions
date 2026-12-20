@@ -6,12 +6,13 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 import teamExtension from "../src/index.ts";
 import { InboxDelivery } from "../src/inbox-delivery.ts";
 import { TeamStore } from "../src/store.ts";
 import type { AgentRegistration } from "../src/types.ts";
+import { hostContext } from "./omp-host.ts";
 
 async function waitFor(predicate: () => boolean): Promise<void> {
 	const deadline = Date.now() + 2_000;
@@ -194,6 +195,7 @@ test("native inline receipts prevent restart replay while references await inbox
 	const receiptEvents: Promise<unknown>[] = [];
 	const tools = new Map<string, any>();
 	const ctx = {
+		...hostContext(),
 		cwd: store.root,
 		hasUI: false,
 		sessionManager: {
@@ -246,6 +248,7 @@ test("native inline receipts prevent restart replay while references await inbox
 	const [delivered] = await store.readInbox(recipient.agent_id, { messageId: message.metadata.id });
 	assert.equal(delivered?.read_at !== null, true);
 
+	await emit("session_shutdown");
 	await emit("session_start");
 	assert.equal(nativeMessages.length, 1);
 

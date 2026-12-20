@@ -1,8 +1,8 @@
 # pi-durable-inbox
 
-Agents should be able to notify teammates reliably even across a reload or
-restart. Durable Inbox writes each message to disk before trying to deliver it,
-then hands it to Pi's native messaging API. Pi can steer a busy agent or wake an
+Agents should be able to notify teammates reliably even across a restart.
+Durable Inbox writes each message to disk before trying to deliver it, then
+hands it to omp's native messaging API. omp can steer a busy agent or wake an
 idle one without using the terminal's input buffer. The file remains available
 if immediate delivery fails.
 
@@ -19,15 +19,10 @@ provides:
   through a caller-supplied native sender, never via terminal or user-input
   injection. Delivery format and sender identity are consumer hooks, so
   different packages keep different semantics over the same proven mechanics:
-  deduplicated, offline-queued and delivered on startup. For in-process reload
-  handoffs, `stop({ preserveDelivered: true })` retains successfully notified
-  IDs, `snapshotDelivered()` exports them, and `start(recipient, snapshot)`
-  suppresses duplicate backlog notifications. Queued-but-unsent IDs remain
-  eligible for the replacement runtime's scan. Ordinary stop/start and cold
-  startup retain the existing unread-backlog behavior.
-- `sendNativeNotification`: sends a visible custom Pi message with a
+  deduplicated, offline-queued and delivered on startup.
+- `sendNativeNotification`: sends a visible custom message with a
   package-specific renderer, always using `deliverAs="steer"` and
-  `triggerTurn=true`. Pi steers an active run and starts a new run when idle.
+  `triggerTurn=true`. omp steers an active run and starts a new run when idle.
   Neither path uses `pi.sendUserMessage` or modifies the interactive editor.
 
 ## Development

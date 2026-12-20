@@ -7,12 +7,13 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 
 import { consoleAgentSocket, TEAM_ALIAS_PATH, type AliasIdentity } from "../src/console-alias-protocol.ts";
 import teamExtension from "../src/index.ts";
 import { parseInlineMessageId } from "../src/message-format.ts";
 import { TeamStore } from "../src/store.ts";
+import { hostContext } from "./omp-host.ts";
 
 interface Notice {
 	content: string;
@@ -37,7 +38,7 @@ test("Console aliases are optional sender and roster metadata; only a self searc
 		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) { handlers.set(event, handler); },
 	} as unknown as ExtensionAPI;
 	const ctx = {
-		cwd: dir, hasUI: false,
+		...hostContext(), cwd: dir, hasUI: false,
 		sessionManager: { getSessionId: () => "current-recipient", getBranch: () => [] },
 	} as unknown as Parameters<ToolDefinition["execute"]>[4];
 	const call = async (name: string, params: Record<string, unknown>) =>
