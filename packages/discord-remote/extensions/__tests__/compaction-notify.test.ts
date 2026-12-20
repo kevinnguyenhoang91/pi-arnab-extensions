@@ -100,12 +100,17 @@ function createHarness() {
       await commandHandler("start", {
         cwd: "/test-project",
         ui: { notify: vi.fn(), setStatus: vi.fn() },
+        agent: { kind: "main" },
+        sessionManager: { getSessionId: () => "session-1" },
       });
     },
     async emit(name: string, event: any = {}) {
       const handler = handlers.get(name);
       if (!handler) throw new Error(`No handler registered for ${name}`);
       return handler(event);
+    },
+    has(name: string) {
+      return handlers.has(name);
     },
   };
 }
@@ -118,27 +123,38 @@ describe("compaction lifecycle notifications", () => {
     discord.channel.send.mockImplementation(discord.recordSend);
   });
 
-  it("registers all three compaction handlers", () => {
-    const harness = createHarness();
-    expect(harness.emit("session_before_compact", {})).resolves.toBeUndefined();
-    expect(harness.emit("session_compact", {})).resolves.toBeUndefined();
-    expect(harness.emit("session_compact_failed", {})).resolves.toBeUndefined();
+  const autoStart = (reason: string) => ({ reason, action: "context-full" });
+  const autoEnd = (overrides: Record<string, unknown> = {}) => ({
+    action: "context-full",
+    result: undefined,
+    aborted: false,
+    willRetry: false,
+    ...overrides,
   });
 
-  it("posts a start message with the threshold reason", async () => {
+  it("listens to OMP's compaction events", () => {
+    const harness = createHarness();
+    for (const name of ["auto_compaction_start", "session_before_compact", "session_compact", "auto_compaction_end"]) {
+      expect(harness.has(name)).toBe(true);
+    }
+  });
+
+  it("posts a start message with the threshold reason of an automatic compaction", async () => {
     const harness = createHarness();
     await harness.start();
 
-    await harness.emit("session_before_compact", { reason: "threshold" });
+    await harness.emit("auto_compaction_start", autoStart("threshold"));
+    await harness.emit("session_before_compact", {});
     expect(discord.sent).toEqual(["🗜️ Compacting context… (context threshold reached)"]);
   });
 
-  it("posts a start message with the overflow and manual reasons", async () => {
+  it("posts the overflow reason, then treats a compaction without auto start as manual", async () => {
     const harness = createHarness();
     await harness.start();
 
-    await harness.emit("session_before_compact", { reason: "overflow" });
-    await harness.emit("session_before_compact", { reason: "manual" });
+    await harness.emit("auto_compaction_start", autoStart("overflow"));
+    await harness.emit("session_before_compact", {});
+    await harness.emit("session_before_compact", {});
 
     expect(discord.sent).toEqual([
       "🗜️ Compacting context… (context overflow recovery)",
@@ -149,16 +165,17 @@ describe("compaction lifecycle notifications", () => {
   it("does not send anything when Discord is not connected", async () => {
     const harness = createHarness();
     // Never call start() — no client, no channel.
-    await harness.emit("session_before_compact", { reason: "threshold" });
+    await harness.emit("auto_compaction_start", autoStart("threshold"));
+    await harness.emit("session_before_compact", {});
     await harness.emit("session_compact", { compactionEntry: { tokensBefore: 1000 } });
-    await harness.emit("session_compact_failed", { errorMessage: "boom" });
+    await harness.emit("auto_compaction_end", autoEnd({ errorMessage: "boom" }));
     expect(discord.sent).toEqual([]);
   });
 
   it("session_before_compact returns undefined so compaction is never cancelled", async () => {
     const harness = createHarness();
     await harness.start();
-    const result = await harness.emit("session_before_compact", { reason: "threshold" });
+    const result = await harness.emit("session_before_compact", {});
     expect(result).toBeUndefined();
   });
 
@@ -166,10 +183,7 @@ describe("compaction lifecycle notifications", () => {
     const harness = createHarness();
     await harness.start();
 
-    await harness.emit("session_compact", {
-      reason: "threshold",
-      compactionEntry: { tokensBefore: 123456 },
-    });
+    await harness.emit("session_compact", { compactionEntry: { tokensBefore: 123456 }, fromExtension: false });
     expect(discord.sent).toEqual(["✅ Compaction done — 123,456 tokens before."]);
   });
 
@@ -177,47 +191,47 @@ describe("compaction lifecycle notifications", () => {
     const harness = createHarness();
     await harness.start();
 
-    await harness.emit("session_compact", { reason: "manual" });
+    await harness.emit("session_compact", {});
     expect(discord.sent).toEqual(["✅ Compaction done."]);
   });
 
-  it("posts a cancelled message for aborted failures", async () => {
+  it("posts a cancelled message for aborted automatic compactions", async () => {
     const harness = createHarness();
     await harness.start();
 
-    await harness.emit("session_compact_failed", { reason: "threshold", aborted: true });
+    await harness.emit("auto_compaction_end", autoEnd({ aborted: true }));
     expect(discord.sent).toEqual(["🛑 Compaction cancelled."]);
   });
 
-  it("posts an error message for non-abort failures", async () => {
+  it("posts an error message for failed automatic compactions, noting a retry", async () => {
     const harness = createHarness();
     await harness.start();
 
-    await harness.emit("session_compact_failed", {
-      reason: "overflow",
-      aborted: false,
-      errorMessage: "Context overflow recovery failed: model error",
-    });
-    expect(discord.sent).toEqual(["❌ Compaction failed: Context overflow recovery failed: model error"]);
+    await harness.emit("auto_compaction_end", autoEnd({ errorMessage: "Context overflow recovery failed: model error" }));
+    await harness.emit("auto_compaction_end", autoEnd({ errorMessage: "rate limited", willRetry: true }));
+    expect(discord.sent).toEqual([
+      "❌ Compaction failed: Context overflow recovery failed: model error",
+      "❌ Compaction failed: rate limited (retrying)",
+    ]);
   });
 
-  it("falls back to 'unknown error' when errorMessage is missing", async () => {
+  it("stays silent for skipped and successful automatic compactions", async () => {
     const harness = createHarness();
     await harness.start();
 
-    await harness.emit("session_compact_failed", { reason: "threshold" });
-    expect(discord.sent).toEqual(["❌ Compaction failed: unknown error"]);
+    await harness.emit("auto_compaction_end", autoEnd({ skipped: true, errorMessage: "nothing to compact" }));
+    await harness.emit("auto_compaction_end", autoEnd({ result: { summary: "ok" } }));
+    expect(discord.sent).toEqual([]);
   });
 
   it("does not send a separate cancellation message on a clean start→done cycle", async () => {
     const harness = createHarness();
     await harness.start();
 
-    await harness.emit("session_before_compact", { reason: "threshold" });
-    await harness.emit("session_compact", {
-      reason: "threshold",
-      compactionEntry: { tokensBefore: 50000 },
-    });
+    await harness.emit("auto_compaction_start", autoStart("threshold"));
+    await harness.emit("session_before_compact", {});
+    await harness.emit("session_compact", { compactionEntry: { tokensBefore: 50000 } });
+    await harness.emit("auto_compaction_end", autoEnd({ result: { summary: "ok" } }));
 
     expect(discord.sent).toEqual([
       "🗜️ Compacting context… (context threshold reached)",

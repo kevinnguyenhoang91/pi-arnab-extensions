@@ -1,10 +1,10 @@
 /**
- * pi-discord-remote — control this Pi session from Discord
+ * pi-discord-remote — control this OMP session from Discord
  *
  * Each /discord start creates a fresh text channel named after the
- * current working directory + date (e.g. "kaleidoscope-may09").  On stop
- * (or session shutdown) the channel is deleted to stay within Discord's
- * per-server channel limit.
+ * current working directory + date (e.g. "kaleidoscope-may09").  On stop,
+ * session switch, or exit the channel is deleted to stay within Discord's
+ * per-server channel limit. Subagent sessions never connect.
  *
  * Bot permissions required:
  *   • Read/Send Messages, Add Reactions  (existing)
@@ -12,14 +12,14 @@
  *
  * Commands:
  *   /discord setup       — interactive setup (token, guildId, categoryId, allowed users)
- *   /discord start       — create channel + connect
+ *   /discord start       — create channel + connect (re-reads live settings when connected)
  *   /discord stop        — delete channel + disconnect
  *   /discord status      — show connection state
  *   /discord open-config — edit config.json in the editor
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import type { AgentEndEvent, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { Type } from "@oh-my-pi/omptype/typebox";
 import {
   Client,
   ChannelType,
@@ -56,7 +56,7 @@ import {
 } from "./helpers.js";
 import { colorStatus } from "./status-color.js";
 import { detectImageMediaType, formatByteSize } from "./image-metadata.js";
-import { ReloadDispatcher } from "./reload-dispatcher.js";
+import { SerialQueue } from "./serial-queue.js";
 import { CONTROL_COMMANDS, isControlMessage, runControlMessage } from "./control-commands.js";
 import type { ControlEnv } from "./control-commands.js";
 
@@ -64,9 +64,6 @@ import type { ControlEnv } from "./control-commands.js";
 const RECONNECT_BASE_DELAY_MS = 2_000;
 const RECONNECT_MAX_DELAY_MS = 60_000;
 const RECONNECT_MAX_ATTEMPTS = 10;
-/** Grace before checking a bridged (reload-surviving) client's liveness, so an
- * in-flight login is not destroyed prematurely. */
-const RELOAD_LIVENESS_GRACE_MS = 5_000;
 
 interface RunningSubagent {
   type?: string;
@@ -103,45 +100,10 @@ interface DisplayWatch extends WatchSnapshot {
   reported: boolean;
 }
 
-interface ActivityBridgeState {
-  subagentsAvailable: boolean;
-  runningSubagents: Map<string, RunningSubagent>;
-  runningBackgroundTasks: Map<string, RunningBackgroundTask>;
-  settledBackgroundTaskIds: Set<string>;
-  watches: Map<string, DisplayWatch>;
-}
-
-interface ActivityBusHandoff {
-  activity: ReloadDispatcher<{ channel: string; event: any }>;
-  responses: Map<string, ReloadDispatcher<any>>;
-  subscriptions: Array<() => void>;
-}
-
-interface GatewayHandoff {
+/** Gateway listeners attached to one Discord client. */
+interface Gateway {
   client: Client;
-  messages: ReloadDispatcher<Message>;
-  errors: ReloadDispatcher<Error>;
-  disconnects: ReloadDispatcher<unknown>;
-  detachTransport: () => void;
-}
-
-interface ReloadBridge {
-  client: Client;
-  config: Config;
-  activeChannelId: string | null;
-  sessionChannelName: string | null;
-  sessionId: string | null;
-  root: string;
-  gateway?: GatewayHandoff;
-  activityBus?: ActivityBusHandoff;
-  activityReports?: ReloadDispatcher<string>;
-  activityState?: ActivityBridgeState;
-  reconnectAttempt?: number;
-  reconnectFailed?: boolean;
-  reconnectRemainingMs?: number | null;
-  pendingReplyChannelId?: string | null;
-  pendingReplyUserId?: string | null;
-  injectedQueue?: string[];
+  detach: () => void;
 }
 
 interface ImageSendResult {
@@ -155,26 +117,21 @@ interface ImageSendResult {
   destination?: string;
 }
 
-const RELOAD_BRIDGE_KEY = Symbol.for("pi-discord-remote.reload-bridge");
-
-function peekReloadBridge(): ReloadBridge | null {
-  return (Reflect.get(globalThis, RELOAD_BRIDGE_KEY) ?? null) as ReloadBridge | null;
+/** True when the run ended because the user (or an extension) aborted it. */
+function endedAborted(event: AgentEndEvent): boolean {
+  for (let i = event.messages.length - 1; i >= 0; i--) {
+    const message = event.messages[i];
+    if (message?.role === "assistant") return message.stopReason === "aborted";
+  }
+  return false;
 }
 
-function takeReloadBridge(): ReloadBridge | null {
-  const bridge = (Reflect.get(globalThis, RELOAD_BRIDGE_KEY) ?? null) as ReloadBridge | null;
-  Reflect.deleteProperty(globalThis, RELOAD_BRIDGE_KEY);
-  return bridge;
-}
-
-function storeReloadBridge(bridge: ReloadBridge): void {
-  Reflect.set(globalThis, RELOAD_BRIDGE_KEY, bridge);
-}
-
-// Pi creates a new extension runtime on /reload. Keep only the live transport
-// across that boundary; old listeners and contexts must never survive it.
-let activeSessionId: string | null = null;
-let activeRoot: string | null = null;
+const AUTO_COMPACTION_REASONS: Record<string, string> = {
+  threshold: "context threshold reached",
+  overflow: "context overflow recovery",
+  idle: "idle compaction",
+  incomplete: "incomplete turn recovery",
+};
 
 // ─── Extension ────────────────────────────────────────────────────────────────
 
@@ -188,24 +145,28 @@ export default function (pi: ExtensionAPI) {
   }
 
   let client: Client | null = null;
-  let gateway: GatewayHandoff | undefined;
+  let gateway: Gateway | undefined;
   let activeConfig: Config | null = null;
   const runtime: RuntimeState = { activeChannelId: null, sessionChannelName: null };
+  // Session this runtime is bound to; OMP keeps one runtime across session
+  // switches, so a changed id means the previous session ended.
+  let activeSessionId: string | null = null;
+  // Subagent sessions load every extension too; they must never connect.
+  let isSubagent = false;
+  // Reason of the auto compaction announced by the next session_before_compact.
+  let pendingAutoCompactionReason: string | null = null;
 
   let agentBusy = false;
-  // Latest Pi context for control commands (!status, !model, !!). Refreshed by
-  // session_start and every agent event; a reload creates a fresh runtime that
-  // captures its own, so a stale one is never used across a reload.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let controlCtx: any = null;
-  let reloadPending = false;
+  // Latest context for control commands (!status, !model, !!). Refreshed by
+  // session lifecycle and agent events.
+  let controlCtx: ExtensionContext | null = null;
   let pendingReplyChannelId: string | null = null;
   let pendingReplyUserId: string | null = null;
   let postedThinkingNotice = false;
   let postedAssistantReply = false;
-  // Provider-error tracking across Pi's automatic retries. agent_end fires after
-  // every failed attempt (and Pi may retry afterwards), so this is reset only
-  // on success or when the run settles — never at agent_start.
+  // Provider-error tracking across automatic retries. agent_end fires after
+  // every stopped loop (a retry continues the run), so this is reset only on
+  // success or when the run settles — never at agent_start.
   let providerErrorCount = 0;
   let lastProviderError: string | null = null;
   let providerErrorUserId: string | null = null;
@@ -225,22 +186,12 @@ export default function (pi: ExtensionAPI) {
   // ── Reconnection state ────────────────────────────────────────────────
   let reconnectAttempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let reconnectDueAt: number | null = null;
   let isShuttingDown = false;
   let reconnectFailed = false;
-  let connectionTransition: Promise<void> | null = null;
   let lifecycleEpoch = 0;
   // Captured at connect time so reconnect can reuse them
-  let connectNotify: ((msg: string, level: "success" | "error" | "warning" | "info") => void) | null = null;
+  let connectNotify: ((msg: string, level: "info" | "warning" | "error") => void) | null = null;
   let connectSetStatus: ((key: string, val: string | undefined) => void) | null = null;
-  let reloadLivenessTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function clearReloadLivenessTimer(): void {
-    if (reloadLivenessTimer) {
-      clearTimeout(reloadLivenessTimer);
-      reloadLivenessTimer = null;
-    }
-  }
 
   // ── Optional activity tracking (pi-subagents, pi-background-tasks, pi-watch)
   // All integrations use only the shared pi.events bus. Missing plugins
@@ -282,8 +233,8 @@ export default function (pi: ExtensionAPI) {
     string,
     (watches: WatchSnapshot[] | undefined) => void
   >();
-  const bridgedActivityReports = peekReloadBridge()?.activityReports;
-  let activityReports = bridgedActivityReports ?? new ReloadDispatcher<string>();
+  // Activity reports post in the order they were raised.
+  const activityReports = new SerialQueue<string>((text) => sendActivityStatus(text), "Activity report");
 
   function activityLabel(value: string | undefined, fallback: string): string {
     const label = value?.trim() || fallback;
@@ -332,52 +283,13 @@ export default function (pi: ExtensionAPI) {
     BG_TERMINAL_CHANNEL,
   ];
   const STATUS_RESPONSE_CHANNELS = [BG_RESPONSE_CHANNEL, JOB_RESPONSE_CHANNEL, WATCH_RESPONSE_CHANNEL];
-  const bridgedActivityBus = peekReloadBridge()?.activityBus;
-  let activityBus: ActivityBusHandoff = bridgedActivityBus ?? {
-    activity: new ReloadDispatcher<{ channel: string; event: any }>(),
-    responses: new Map<string, ReloadDispatcher<any>>(),
-    subscriptions: [],
-  };
+  // One runtime serves every session of the process, so these subscriptions
+  // live until session_shutdown.
+  const busSubscriptions = [...ACTIVITY_CHANNELS, ...STATUS_RESPONSE_CHANNELS].map((channel) =>
+    pi.events.on(channel, (event) => handleActivityEvent(channel, event)),
+  );
 
-  // Pi unsubscribes every pi.events.on() handler of a runtime when /reload
-  // invalidates it, so handlers registered by a previous runtime cannot be
-  // carried across a reload. The dispatchers (and any events buffered in them)
-  // are what the bridge preserves; each runtime attaches its own subscriptions.
-  // Releasing the inherited ones first is idempotent and also prevents double
-  // delivery on a Pi version that leaves them active.
-  function subscribeActivityBus(): void {
-    for (const unsubscribe of activityBus.subscriptions.splice(0)) {
-      try { unsubscribe(); } catch { /* already released with the old runtime */ }
-    }
-    for (const channel of ACTIVITY_CHANNELS) {
-      activityBus.subscriptions.push(pi.events.on(channel, (event: any) =>
-        activityBus.activity.publish({ channel, event }),
-      ));
-    }
-    for (const channel of STATUS_RESPONSE_CHANNELS) {
-      let dispatcher = activityBus.responses.get(channel);
-      if (!dispatcher) {
-        dispatcher = new ReloadDispatcher<any>();
-        activityBus.responses.set(channel, dispatcher);
-      }
-      const target = dispatcher;
-      activityBus.subscriptions.push(pi.events.on(channel, (event: any) => target.publish(event)));
-    }
-  }
-
-  function bindActivityBus(): void {
-    activityBus.activity.bind(handleActivityEvent);
-    for (const [channel, dispatcher] of activityBus.responses) {
-      dispatcher.bind((event) => handleActivityEvent({ channel, event }));
-    }
-  }
-
-  function detachActivityBus(bus: ActivityBusHandoff): void {
-    bus.activity.detach();
-    for (const dispatcher of bus.responses.values()) dispatcher.detach();
-  }
-
-  function handleActivityEvent({ channel, event }: { channel: string; event: any }): Promise<void> | undefined {
+  function handleActivityEvent(channel: string, event: any): Promise<void> | undefined {
     if (channel === "subagents:ready") {
       subagentsAvailable = true;
     } else if (channel === "subagents:started") {
@@ -439,40 +351,15 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  function disposeActivityBus(bus: ActivityBusHandoff): void {
-    detachActivityBus(bus);
-    for (const dispatcher of bus.responses.values()) dispatcher.dispose();
-    bus.activity.dispose();
-    bus.responses.clear();
-    for (const unsubscribe of bus.subscriptions.splice(0)) unsubscribe();
-  }
-
-  subscribeActivityBus();
-  if (!bridgedActivityBus) bindActivityBus();
-  if (!bridgedActivityReports) activityReports.bind(sendActivityStatus);
-
-  async function discardReloadBridge(preserved: ReloadBridge): Promise<void> {
-    if (preserved.activityBus) {
-      disposeActivityBus(preserved.activityBus);
-      if (activityBus === preserved.activityBus) {
-        activityBus = {
-          activity: new ReloadDispatcher<{ channel: string; event: any }>(),
-          responses: new Map<string, ReloadDispatcher<any>>(),
-          subscriptions: [],
-        };
-        subscribeActivityBus();
-        bindActivityBus();
-      }
-    }
-    disposeGateway(preserved.gateway);
-    if (preserved.activityReports) {
-      preserved.activityReports.dispose();
-      if (activityReports === preserved.activityReports) {
-        activityReports = new ReloadDispatcher<string>();
-        activityReports.bind(sendActivityStatus);
-      }
-    }
-    await preserved.client.destroy().catch(() => {});
+  /** Drops the previous session's activity snapshot and answers pending status queries. */
+  function resetSessionActivity(): void {
+    for (const settle of [...pendingBackgroundStatusRequests.values()]) settle(undefined);
+    for (const settle of [...pendingJobStatusRequests.values()]) settle(undefined);
+    for (const settle of [...pendingWatchStatusRequests.values()]) settle(undefined);
+    runningSubagents.clear();
+    runningBackgroundTasks.clear();
+    settledBackgroundTaskIds.clear();
+    watches.clear();
   }
 
   function queueActivityReport(text: string): Promise<void> {
@@ -486,7 +373,7 @@ export default function (pi: ExtensionAPI) {
     if (!meta) return;
     runningSubagents.delete(event.id);
     // Always announce completion, including agents that started and finished
-    // within one turn and agents that finish after Pi has become idle.
+    // within one turn and agents that finish after the session has become idle.
     return queueActivityReport(`${succeeded ? "✅ Finished" : "❌ Failed"}: ${subagentLabel(meta)}`);
   }
 
@@ -666,7 +553,7 @@ export default function (pi: ExtensionAPI) {
 
   // Where activity should be mirrored right now: the channel that started the
   // current turn, or — when echo is enabled — the session channel for turns
-  // typed in the pi terminal.
+  // typed in the OMP terminal.
   function mirrorTargetChannelId(): string | null {
     return pendingReplyChannelId ?? (activeConfig?.echo ? runtime.activeChannelId : null);
   }
@@ -700,7 +587,7 @@ export default function (pi: ExtensionAPI) {
     discordTypingTimer.unref();
   }
 
-  // Pi's built-in Working indicator appears at turn_start and disappears at
+  // OMP's built-in Working indicator appears at turn_start and disappears at
   // agent_end. Discord typing expires after roughly ten seconds, so refresh it
   // while that same lifecycle is active. There is no Discord API to retract an
   // already-sent typing indicator immediately.
@@ -911,9 +798,8 @@ export default function (pi: ExtensionAPI) {
 
   // ── Mirror assistant output ───────────────────────────────────────────────
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("agent_start", async (_event: any, ctx: any) => {
-    if (ctx) controlCtx = ctx;
+  pi.on("agent_start", async (_event, ctx) => {
+    controlCtx = ctx;
     agentBusy = true;
     stopDiscordTyping();
     postedThinkingNotice = false;
@@ -921,18 +807,16 @@ export default function (pi: ExtensionAPI) {
     lastImageArtifactPath = null;
   });
 
-  // This is the same event that displays Pi's built-in ⠏ Working indicator.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("turn_start", async (_event: any) => {
+  // This is the same event that displays the built-in Working indicator.
+  pi.on("turn_start", async () => {
     await startDiscordTyping();
   });
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("tool_result", async (event: any) => {
+  pi.on("tool_result", async (event) => {
     // Capture latest browser image artifact path for follow-up discord_send_image calls.
     if (event.toolName === "agent_browser") {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const artifacts: any[] = event.details?.artifacts ?? [];
+      const details = event.details as { artifacts?: Array<{ kind?: string; absolutePath?: string; path?: string }> } | undefined;
+      const artifacts = details?.artifacts ?? [];
       for (const artifact of artifacts) {
         if (artifact?.kind === "image") {
           const candidate = artifact.absolutePath ?? artifact.path;
@@ -944,31 +828,24 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("message_update", async (event: any) => {
+  pi.on("message_update", async (event) => {
     if (!mirrorTargetChannelId()) return;
     if (event.message.role !== "assistant") return;
 
     if (postedThinkingNotice) return;
-    const hasThinking = (event.message.content as Array<{ type: string }>)
-      .some((c) => c.type === "thinking");
+    const hasThinking = event.message.content.some((c) => c.type === "thinking");
     if (hasThinking) {
       postedThinkingNotice = true;
       await sendToActiveChannel("💭 _Thinking…_");
     }
   });
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("tool_execution_start", async (event: any) => {
+  pi.on("tool_execution_start", async (event) => {
     if (!mirrorTargetChannelId()) return;
     await sendToActiveChannel(toolLabel(event.toolName, event.args));
   });
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("message_end", async (event: any) => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const content = event.message.content as Array<any>;
-
+  pi.on("message_end", async (event) => {
     // Mirror displayable custom messages generically so Discord tracks the
     // same extension notifications as the CLI. Both background plugins share
     // the specialized terminal path, which also works without echo and shares
@@ -988,10 +865,10 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (event.message.role === "user") {
-      const text = content
-        .filter((c) => c.type === "text" && typeof c.text === "string")
-        .map((c) => c.text as string)
-        .join("");
+      const { content } = event.message;
+      const text = typeof content === "string"
+        ? content
+        : content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("");
       if (!text.trim()) return;
       // A prompt we injected from Discord — consume it so echo doesn't bounce
       // it back into the channel it came from.
@@ -999,7 +876,7 @@ export default function (pi: ExtensionAPI) {
         injectedQueue.shift();
         return;
       }
-      // A prompt typed in the pi terminal — mirror it when echo is enabled.
+      // A prompt typed in the OMP terminal — mirror it when echo is enabled.
       if (activeConfig?.echo && client && runtime.activeChannelId) {
         try {
           const channel = (await client.channels.fetch(runtime.activeChannelId)) as TextChannel | null;
@@ -1018,7 +895,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    // Surface provider/request failures. Pi records them as assistant messages
+    // Surface provider/request failures. OMP records them as assistant messages
     // with stopReason "error" and (usually) empty content, which the text
     // mirroring below would silently skip.
     if (event.message.role === "assistant") {
@@ -1027,12 +904,12 @@ export default function (pi: ExtensionAPI) {
         providerErrorCount += 1;
         lastProviderError = formatErrorForDiscord(event.message.errorMessage);
         providerErrorUserId = pendingReplyUserId ?? providerErrorUserId;
-        // Only the first error of a streak is announced; repeats during Pi's
-        // automatic retries would be noise. Final failure is reported at
-        // agent_settled.
+        // Only the first error of a streak is announced; repeats during
+        // automatic retries would be noise. Final failure is reported when
+        // the run settles.
         if (providerErrorCount === 1) {
           await sendActivityStatus(
-            `⚠️ Provider error (Pi may retry automatically):\n${lastProviderError}`,
+            `⚠️ Provider error (OMP may retry automatically):\n${lastProviderError}`,
           );
         }
       } else if (stopReason !== "aborted" && providerErrorCount > 0) {
@@ -1046,11 +923,10 @@ export default function (pi: ExtensionAPI) {
 
     // Mirror each completed assistant message independently. Steering user
     // messages therefore appear between the replies that preceded and followed
-    // them, exactly as they do in Pi's transcript.
+    // them, exactly as they do in the session transcript.
     if (event.message.role === "assistant") {
-      const text = content
-        .filter((c) => c.type === "text" && typeof c.text === "string")
-        .map((c) => c.text as string)
+      const text = event.message.content
+        .flatMap((c) => (c.type === "text" ? [c.text] : []))
         .join("")
         .trim();
       if (!text || !mirrorTargetChannelId() || !client) return;
@@ -1061,15 +937,24 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("agent_end", async (_event: any) => {
-    // agentBusy stays true here — steering or follow-up work can start another
-    // run right after agent_end. It is released by agent_settled.
+  // OMP fires agent_end for every stopped model loop. `willContinue` marks a
+  // loop whose run goes on (automatic retry or continuation, or background
+  // work that resumes the run); without it the run has settled.
+  pi.on("agent_end", async (event, ctx) => {
+    controlCtx = ctx;
+    const settled = event.willContinue !== true;
     stopDiscordTyping();
+    await postLoopBoundary(settled);
+    if (settled) await settleRun(endedAborted(event));
+  });
+
+  async function postLoopBoundary(settled: boolean): Promise<void> {
     const targetChannelId = mirrorTargetChannelId();
     if (!targetChannelId || !client) {
-      pendingReplyChannelId = null;
-      pendingReplyUserId = null;
+      if (settled) {
+        pendingReplyChannelId = null;
+        pendingReplyUserId = null;
+      }
       postedAssistantReply = false;
       return;
     }
@@ -1082,69 +967,66 @@ export default function (pi: ExtensionAPI) {
 
     // Replies have already been posted at message_end. Keep the completion
     // mention and visual boundary as run-level metadata, not a reply buffer.
+    // Only the settled run mentions its requester; a paused run keeps its
+    // Discord route so the continuation is mirrored to the same channel.
     const hasRunningSubagents = subagentsAvailable && runningSubagents.size > 0;
     const hasRunningBackgroundTasks = runningBackgroundTasks.size > 0;
     if (postedAssistantReply || hasRunningSubagents || hasRunningBackgroundTasks || watches.size > 0) {
-      const mention = pendingReplyUserId ? `<@${pendingReplyUserId}> ` : "";
+      const mention = settled && pendingReplyUserId ? `<@${pendingReplyUserId}> ` : "";
       await sendToActiveChannel(mention + TURN_DIVIDER);
       postedAssistantReply = false;
     }
     await postRunningActivity();
-    pendingReplyChannelId = null;
-    pendingReplyUserId = null;
-  });
+    if (settled) {
+      pendingReplyChannelId = null;
+      pendingReplyUserId = null;
+    }
+  }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("agent_settled", async (event: any) => {
-    // No remaining automatic work (runs, retries, steering, follow-ups) —
-    // the session is truly idle and new Discord messages start fresh turns.
+  async function settleRun(aborted: boolean): Promise<void> {
+    // No remaining automatic work (retries, continuations, steering) — the
+    // session is idle and new Discord messages start fresh turns.
     agentBusy = false;
-    // The run ended with no further retry/compaction/queued work. If the last
-    // provider request failed, the run died without a reply — say so.
+    // If the last provider request failed, the run died without a reply — say so.
     const failedError = lastProviderError;
     const failedCount = providerErrorCount;
     const failedUserId = providerErrorUserId;
     providerErrorCount = 0;
     lastProviderError = null;
     providerErrorUserId = null;
-    if (failedError && !event?.aborted) {
+    if (failedError && !aborted) {
       const mention = failedUserId ? `<@${failedUserId}> ` : "";
       await sendActivityStatus(
         `${mention}❌ Run failed after ${failedCount} provider error${failedCount === 1 ? "" : "s"}:\n${failedError}`,
       );
     }
-    if (event?.aborted) {
+    if (aborted) {
       await sendToActiveChannel(
         "🛑 Agent interrupted",
         runtime.activeChannelId ?? mirrorTargetChannelId() ?? undefined,
       );
     }
-    if (reloadPending) {
-      reloadPending = false;
-      requestDiscordReload();
-    }
-  });
+  }
 
   // ── Compaction lifecycle notifications ────────────────────────────────
-  // Pi fires these extension events on both automatic (threshold/overflow)
-  // and manual (/compact) compaction. session_before_compact is awaited by
-  // the session before compaction begins — this handler must stay fast and
-  // must NOT return a value (returning { cancel: true } would cancel it).
+  // session_before_compact fires for automatic and manual (/compact)
+  // compaction; an automatic one is announced first by auto_compaction_start,
+  // which carries the reason. session_before_compact is awaited before
+  // compaction begins — this handler must stay fast and must NOT return a
+  // value (returning { cancel: true } would cancel it).
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("session_before_compact", async (event: any) => {
-    const reason =
-      event?.reason === "manual"
-        ? "manual /compact"
-        : event?.reason === "overflow"
-          ? "context overflow recovery"
-          : "context threshold reached";
+  pi.on("auto_compaction_start", async (event) => {
+    pendingAutoCompactionReason = AUTO_COMPACTION_REASONS[event.reason] ?? "automatic compaction";
+  });
+
+  pi.on("session_before_compact", async () => {
+    const reason = pendingAutoCompactionReason ?? "manual /compact";
+    pendingAutoCompactionReason = null;
     await sendActivityStatus(`🗜️ Compacting context… (${reason})`);
   });
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("session_compact", async (event: any) => {
-    const tokensBefore = event?.compactionEntry?.tokensBefore;
+  pi.on("session_compact", async (event) => {
+    const tokensBefore = event.compactionEntry?.tokensBefore;
     const suffix =
       typeof tokensBefore === "number" && tokensBefore > 0
         ? ` — ${tokensBefore.toLocaleString("en-US")} tokens before`
@@ -1152,127 +1034,120 @@ export default function (pi: ExtensionAPI) {
     await sendActivityStatus(`✅ Compaction done${suffix}.`);
   });
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("session_compact_failed", async (event: any) => {
-    if (event?.aborted) {
+  // Failures are observable for automatic compaction only; a failed manual
+  // /compact is reported by OMP itself.
+  pi.on("auto_compaction_end", async (event) => {
+    pendingAutoCompactionReason = null;
+    if (event.skipped) return;
+    if (event.aborted) {
       await sendActivityStatus("🛑 Compaction cancelled.");
-      return;
+    } else if (event.errorMessage) {
+      await sendActivityStatus(
+        `❌ Compaction failed: ${event.errorMessage}${event.willRetry ? " (retrying)" : ""}`,
+      );
     }
-    await sendActivityStatus(
-      `❌ Compaction failed: ${event?.errorMessage ?? "unknown error"}`,
-    );
   });
 
-  // ── Auto-connect on interactive sessions (per-project opt-in) ───────
-  // Fires when a session starts. "new", "resume", and the generic "startup"
-  // reason are auto-connected when the project opts in. Some Pi launch paths
-  // resume an existing session with reason "startup" rather than "resume".
-  // Subagent child sessions also use "startup" and load normal extensions,
-  // but have no dialog-capable UI. Restrict autoStart to interactive sessions
-  // so children (including in-memory children) never create independent
-  // Discord mirrors. This deliberately avoids parentSession lineage checks:
-  // legitimate top-level handoffs and forks also carry parentSession.
-  // Headless sessions are manual-only. "reload" only adopts a valid
-  // same-session bridged client; without one it remains disconnected and
-  // never applies initial-launch autoStart policy.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pi.on("session_start", async (event: any, ctx: any) => {
-    lifecycleEpoch++;
-    controlCtx = ctx ?? null;
+  // ── Session lifecycle ────────────────────────────────────────────────────
+  // OMP keeps one extension runtime for the whole process: session_start
+  // fires once, session_switch/session_branch move the runtime to another
+  // session, and session_shutdown is the real teardown. Each session gets its
+  // own channel, so moving to a different session id closes the old channel
+  // first. Subagent sessions load this extension too but never connect.
+
+  function bindSession(ctx: ExtensionContext): void {
+    controlCtx = ctx;
     connectNotify = (msg, level) => ctx.ui.notify(msg, level);
     connectSetStatus = (key, val) => ctx.ui.setStatus(key, val);
-    activeSessionId = ctx.sessionManager?.getSessionId?.() ?? null;
-    activeRoot = ctx?.cwd ?? process.cwd();
-    const preserved = takeReloadBridge();
-    if (event?.reason === "reload") {
-      if (preserved && preserved.sessionId === activeSessionId && preserved.root === activeRoot) {
-        client = preserved.client;
-        activeConfig = preserved.config;
-        // Pick up edits to live settings (displayNames, allowedUserIds, echo,
-        // steer, reactions) made since the session connected. Connection
-        // identity is kept; a failed or stale re-read keeps the old config.
-        try {
-          const reloadEpoch = lifecycleEpoch;
-          const fresh = await loadEffectiveConfig(activeRoot ?? undefined);
-          if (fresh && reloadEpoch === lifecycleEpoch && activeConfig) {
-            activeConfig = refreshLiveConfig(activeConfig, fresh);
-          }
-        } catch (error) {
-          console.error("[pi-discord-remote] Config refresh on reload failed; keeping previous settings:", error);
-        }
-        gateway = preserved.gateway;
-        runtime.activeChannelId = preserved.activeChannelId;
-        runtime.sessionChannelName = preserved.sessionChannelName;
-        pendingReplyChannelId = preserved.pendingReplyChannelId ?? null;
-        pendingReplyUserId = preserved.pendingReplyUserId ?? null;
-        injectedQueue.splice(0, injectedQueue.length, ...(preserved.injectedQueue ?? []));
-        if (preserved.activityState) {
-          subagentsAvailable = preserved.activityState.subagentsAvailable;
-          runningSubagents.clear();
-          for (const [id, value] of preserved.activityState.runningSubagents) runningSubagents.set(id, value);
-          runningBackgroundTasks.clear();
-          for (const [id, value] of preserved.activityState.runningBackgroundTasks) runningBackgroundTasks.set(id, value);
-          settledBackgroundTaskIds.clear();
-          for (const id of preserved.activityState.settledBackgroundTaskIds) settledBackgroundTaskIds.add(id);
-          watches.clear();
-          for (const [id, value] of preserved.activityState.watches) watches.set(id, value);
-        }
-        isShuttingDown = false;
-        reconnectAttempt = preserved.reconnectAttempt ?? 0;
-        reconnectFailed = preserved.reconnectFailed ?? false;
-        activityReports.bind(sendActivityStatus);
-        bindActivityBus();
-        attachClientHandlers(client);
-        await Promise.all([refreshRunningBackgroundTasks(), refreshWatches()]);
-        const channelLabel = runtime.sessionChannelName ?? runtime.activeChannelId ?? "unknown";
-        connectSetStatus("pi-discord-remote", colorStatus(`💬 Discord: #${channelLabel}`, "success"));
-        // The bridged socket may have died during the reload window (or a
-        // reconnect may already have failed before it). Resume an existing
-        // reconnect schedule at its remaining delay; otherwise verify a
-        // settled connection after a short grace period.
-        if (reconnectFailed) {
-          connectSetStatus("pi-discord-remote", colorStatus("❌ Discord: reconnect failed", "error"));
-        } else if (preserved.reconnectRemainingMs != null) {
-          scheduleReconnect(Math.max(0, preserved.reconnectRemainingMs));
-        } else {
-          const bridged = client;
-          reloadLivenessTimer = setTimeout(() => {
-            reloadLivenessTimer = null;
-            if (client !== bridged || isShuttingDown) return;
-            if (!client.isReady()) {
-              console.error("[pi-discord-remote] Bridged Discord client not ready after reload; reconnecting…");
-              connectNotify?.("Discord client unhealthy after reload; reconnecting…", "warning");
-              scheduleReconnect();
-            }
-          }, RELOAD_LIVENESS_GRACE_MS);
-        }
-        const ack = Reflect.get(globalThis, RELOAD_ACK_KEY) as { sessionId: string | null; channelId: string } | undefined;
-        Reflect.deleteProperty(globalThis, RELOAD_ACK_KEY);
-        if (ack && ack.sessionId === activeSessionId && ack.channelId === runtime.activeChannelId) {
-          await sendToActiveChannel("✅ Reloaded.", ack.channelId);
-        }
-        return;
-      }
-      // No valid bridge: reload never applies autoStart. Clean up an
-      // invalid/mismatched bridge and leave this session disconnected.
-      if (preserved) await discardReloadBridge(preserved);
+    activeSessionId = ctx.sessionManager.getSessionId();
+  }
+
+  // Auto-connect (per-project opt-in) only interactive sessions; headless
+  // sessions are manual-only.
+  async function autoStart(ctx: ExtensionContext): Promise<void> {
+    if (!ctx.hasUI || client) return;
+    const startEpoch = lifecycleEpoch;
+    const cfg = await loadEffectiveConfig(ctx.cwd);
+    if (!cfg?.autoStart || lifecycleEpoch !== startEpoch) return;
+    await startClient(
+      cfg,
+      ctx.cwd,
+      (msg, level) => ctx.ui.notify(msg, level),
+      (key, val) => ctx.ui.setStatus(key, val),
+    );
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    if (ctx.agent.kind !== "main") {
+      isSubagent = true;
       return;
     }
-    if (preserved) await discardReloadBridge(preserved);
-    if (event?.reason !== "new" && event?.reason !== "resume" && event?.reason !== "startup") return;
-    if (!ctx?.hasUI) return;
-    if (client) return;
-    const startEpoch = lifecycleEpoch;
-    const cfg = await loadEffectiveConfig(ctx?.cwd);
-    if (cfg?.autoStart && lifecycleEpoch === startEpoch) {
-      await trackConnectionTransition(startClient(
-      cfg,
-      ctx?.cwd ?? process.cwd(),
-      connectNotify,
-      connectSetStatus,
-      ));
-    }
+    lifecycleEpoch++;
+    bindSession(ctx);
+    await autoStart(ctx);
   });
+
+  async function onSessionChanged(ctx: ExtensionContext, allowAutoStart: boolean): Promise<void> {
+    if (isSubagent) return;
+    if (ctx.sessionManager.getSessionId() === activeSessionId) {
+      // The same session was re-opened (e.g. ctx.reload()): keep the connection.
+      controlCtx = ctx;
+      return;
+    }
+    lifecycleEpoch++;
+    await disconnect((key, val) => ctx.ui.setStatus(key, val));
+    resetSessionActivity();
+    agentBusy = false;
+    pendingReplyChannelId = null;
+    pendingReplyUserId = null;
+    postedAssistantReply = false;
+    providerErrorCount = 0;
+    lastProviderError = null;
+    providerErrorUserId = null;
+    injectedQueue.length = 0;
+    bindSession(ctx);
+    if (allowAutoStart) await autoStart(ctx);
+  }
+
+  // /new and /resume connect the new session when the project opts in to
+  // autoStart; forks never auto-connect.
+  pi.on("session_switch", async (event, ctx) => {
+    await onSessionChanged(ctx, event.reason !== "fork");
+  });
+
+  pi.on("session_branch", async (_event, ctx) => {
+    await onSessionChanged(ctx, false);
+  });
+
+  pi.on("session_shutdown", async () => {
+    lifecycleEpoch++;
+    for (const unsubscribe of busSubscriptions.splice(0)) unsubscribe();
+    activityReports.close();
+    resetSessionActivity();
+    await disconnect(() => {});
+  });
+
+  /** Closes the session channel (deleted, or locked when static) and drops the client. */
+  async function disconnect(setStatusFn: (key: string, val: string | undefined) => void): Promise<void> {
+    stopDiscordTyping();
+    isShuttingDown = true;
+    clearReconnectTimer();
+    reconnectAttempt = 0;
+    reconnectFailed = false;
+    const closing = client;
+    if (closing) {
+      await deleteSessionChannel(setStatusFn);
+      await closing.destroy().catch(() => {});
+    }
+    client = null;
+    gateway?.detach();
+    gateway = undefined;
+    activeConfig = null;
+    runtime.activeChannelId = null;
+    runtime.sessionChannelName = null;
+    connectNotify = null;
+    connectSetStatus = null;
+  }
 
   // ── Cleanup helper ───────────────────────────────────────────────────────
 
@@ -1309,7 +1184,7 @@ export default function (pi: ExtensionAPI) {
 
     try {
       const channel = (await client.channels.fetch(runtime.activeChannelId)) as TextChannel | null;
-      if (channel) await channel.delete("Pi session ended");
+      if (channel) await channel.delete("OMP session ended");
     } catch (err) {
       console.error("[pi-discord-remote] Failed to delete channel:", err);
     }
@@ -1325,12 +1200,11 @@ export default function (pi: ExtensionAPI) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    reconnectDueAt = null;
   }
 
-  function scheduleReconnect(resumeDelayMs?: number): void {
+  function scheduleReconnect(): void {
     clearReconnectTimer();
-    if (resumeDelayMs === undefined) reconnectAttempt++;
+    reconnectAttempt++;
 
     if (reconnectAttempt > RECONNECT_MAX_ATTEMPTS) {
       console.error(
@@ -1347,30 +1221,19 @@ export default function (pi: ExtensionAPI) {
 
     // Exponential backoff with jitter: 2s, 4s, 8s, 16s, … up to 60s
     const baseDelay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** (reconnectAttempt - 1), RECONNECT_MAX_DELAY_MS);
-    const jitter = Math.random() * 1_000;
-    const delay = resumeDelayMs ?? baseDelay + jitter;
+    const delay = baseDelay + Math.random() * 1_000;
 
     console.log(
       `[pi-discord-remote] Reconnect attempt ${reconnectAttempt}/${RECONNECT_MAX_ATTEMPTS} in ${Math.round(delay)}ms`,
     );
     connectSetStatus?.("pi-discord-remote", colorStatus(`🔄 Discord: reconnecting (${reconnectAttempt}/${RECONNECT_MAX_ATTEMPTS})…`, "warning"));
 
-    reconnectDueAt = Date.now() + delay;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      reconnectDueAt = null;
       if (isShuttingDown) return;
-      void trackConnectionTransition(attemptReconnect());
+      // A throwing timer callback would take down the whole OMP process.
+      attemptReconnect().catch((error) => console.error("[pi-discord-remote] Reconnect crashed:", error));
     }, delay);
-  }
-
-  async function trackConnectionTransition(operation: Promise<void>): Promise<void> {
-    connectionTransition = operation;
-    try {
-      await operation;
-    } finally {
-      if (connectionTransition === operation) connectionTransition = null;
-    }
   }
 
   async function attemptReconnect(): Promise<void> {
@@ -1383,8 +1246,6 @@ export default function (pi: ExtensionAPI) {
     }
 
     const cfg = activeConfig;
-    const notify = connectNotify ?? ((_m: string, _l: any) => {});
-    const setStatus = connectSetStatus ?? ((_k: string, _v: any) => {});
 
     console.log("[pi-discord-remote] Reconnecting to Discord…");
 
@@ -1408,6 +1269,9 @@ export default function (pi: ExtensionAPI) {
         resolve();
       });
     });
+    // A failed login skips the await below; the later timeout must not become
+    // an unhandled rejection.
+    readyPromise.catch(() => {});
 
     try {
       await operationClient.login(cfg.token);
@@ -1420,8 +1284,8 @@ export default function (pi: ExtensionAPI) {
       reconnectFailed = false;
       const channelLabel = runtime.sessionChannelName ?? runtime.activeChannelId ?? "unknown";
       console.log(`[pi-discord-remote] Reconnected successfully → #${channelLabel}`);
-      notify(`✅ Discord reconnected → #${channelLabel}`, "success");
-      setStatus("pi-discord-remote", colorStatus(`💬 Discord: #${channelLabel}`, "success"));
+      connectNotify?.(`✅ Discord reconnected → #${channelLabel}`, "info");
+      connectSetStatus?.("pi-discord-remote", colorStatus(`💬 Discord: #${channelLabel}`, "success"));
 
       // Post a notice in the channel so the user knows we're back
       if (runtime.activeChannelId) {
@@ -1434,27 +1298,15 @@ export default function (pi: ExtensionAPI) {
           // Channel may have been deleted — that's fine
         }
       }
-    } catch (err: any) {
+    } catch (err) {
       if (client !== operationClient || !activeConfig) return;
-      console.error("[pi-discord-remote] Reconnect failed:", err.message);
+      console.error("[pi-discord-remote] Reconnect failed:", err instanceof Error ? err.message : err);
+      await operationClient.destroy().catch(() => {});
       scheduleReconnect();
     }
   }
 
   // ── Control commands (!status, !model, !!, …) ────────────────────────────
-
-  const RELOAD_ACK_KEY = Symbol.for("pi-discord-remote.reload-ack");
-
-  /** Dispatches the internal command that calls ctx.reload(), which only command handlers may do. */
-  function requestDiscordReload(): void {
-    if (runtime.activeChannelId) {
-      Reflect.set(globalThis, RELOAD_ACK_KEY, {
-        sessionId: activeSessionId,
-        channelId: runtime.activeChannelId,
-      });
-    }
-    pi.sendUserMessage("/discord-reload", { expandPromptTemplates: true });
-  }
 
   function buildControlEnv(): ControlEnv {
     const ctx = controlCtx;
@@ -1463,8 +1315,8 @@ export default function (pi: ExtensionAPI) {
       isBusy: () => agentBusy,
       statusLines: () => [
         `**Model:** ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "none selected"}`,
-        `**Thinking:** ${pi.getThinkingLevel()}`,
-        `**State:** ${agentBusy ? "busy" : "idle"}${reloadPending ? " (reload queued)" : ""}`,
+        `**Thinking:** ${pi.getThinkingLevel() ?? "off"}`,
+        `**State:** ${agentBusy ? "busy" : "idle"}`,
         `**Session:** ${activeSessionId ?? "unknown"}`,
         `**Directory:** ${ctx.cwd}`,
       ],
@@ -1481,19 +1333,10 @@ export default function (pi: ExtensionAPI) {
         if (!found) throw new Error(`model ${m.ref} is no longer available`);
         return pi.setModel(found);
       },
-      currentThinking: () => pi.getThinkingLevel(),
+      currentThinking: () => pi.getThinkingLevel() ?? "off",
       setThinking: (level) => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        pi.setThinkingLevel(level as any);
-        return pi.getThinkingLevel();
-      },
-      requestReload: () => {
-        if (agentBusy) {
-          reloadPending = true;
-          return "queued";
-        }
-        requestDiscordReload();
-        return "now";
+        pi.setThinkingLevel(level);
+        return pi.getThinkingLevel() ?? "off";
       },
       interrupt: () => {
         if (!agentBusy) return false;
@@ -1558,8 +1401,7 @@ export default function (pi: ExtensionAPI) {
           if (activeConfig.reactions !== false) {
             await message.react("⏩").catch(() => {});
           }
-          injectedQueue.push(injected);
-          pi.sendUserMessage(injected, { deliverAs: "steer" });
+          deliverPrompt(message, injected, "steer");
         } else {
           await message.reply("⏳ Still processing the previous message — please wait.").catch(() => {});
         }
@@ -1572,175 +1414,79 @@ export default function (pi: ExtensionAPI) {
 
       pendingReplyChannelId = message.channelId;
       pendingReplyUserId = message.author.id;
-      injectedQueue.push(injected);
-      pi.sendUserMessage(injected);
+      deliverPrompt(message, injected);
     };
   }
 
-  // ── Session cleanup ───────────────────────────────────────────────────────
-
-  pi.on("session_shutdown", async (event: any) => {
-    lifecycleEpoch++;
-    // Do not transfer a half-completed login/channel setup or reconnect.
-    // The old runtime remains fully attached while this transition settles,
-    // then the bridge captures its final state.
-    if (event?.reason === "reload" && connectionTransition) await connectionTransition;
-    stopDiscordTyping();
-    clearReloadLivenessTimer();
-    // Stable transport/bus listeners survive reload and buffer events while
-    // runtime-owned consumers are detached. Full shutdown disposes only our
-    // own subscriptions, never unrelated EventBus or Discord listeners.
-    if (event?.reason === "reload") {
-      activityReports.detach();
-      detachActivityBus(activityBus);
-      detachGatewayConsumers();
-    } else {
-      disposeActivityBus(activityBus);
-      activityReports.dispose();
-    }
-    for (const settle of [...pendingBackgroundStatusRequests.values()]) settle(undefined);
-    for (const settle of [...pendingJobStatusRequests.values()]) settle(undefined);
-    for (const settle of [...pendingWatchStatusRequests.values()]) settle(undefined);
-    const reconnectRemainingMs = reconnectTimer && reconnectDueAt !== null
-      ? Math.max(0, reconnectDueAt - Date.now())
-      : null;
-    clearReconnectTimer();
-    isShuttingDown = true;
-    // Hand the live client and buffered event dispatchers to the replacement
-    // runtime. No gateway listener removal or channel teardown occurs.
-    if (event?.reason === "reload") {
-      if (client) {
-        if (!activeConfig) {
-          // Invariant violation: a client without its config cannot be handed
-          // off or safely re-adopted. Destroy it instead.
-          console.error("[pi-discord-remote] Client alive without config during reload; destroying it");
-          await client.destroy().catch(() => {});
-          disposeGateway(gateway);
-          disposeActivityBus(activityBus);
-          activityReports.dispose();
-        } else {
-          storeReloadBridge({
-            client,
-            config: activeConfig,
-            activeChannelId: runtime.activeChannelId,
-            sessionChannelName: runtime.sessionChannelName,
-            sessionId: activeSessionId,
-            root: activeRoot ?? process.cwd(),
-            gateway,
-            activityBus,
-            activityReports,
-            activityState: {
-              subagentsAvailable,
-              runningSubagents,
-              runningBackgroundTasks,
-              settledBackgroundTaskIds,
-              watches,
-            },
-            reconnectAttempt,
-            reconnectFailed,
-            reconnectRemainingMs,
-            pendingReplyChannelId,
-            pendingReplyUserId,
-            injectedQueue: [...injectedQueue],
-          });
-        }
-        client = null;
-        gateway = undefined;
-        activeConfig = null;
-        runtime.activeChannelId = null;
-        runtime.sessionChannelName = null;
-      } else {
-        disposeGateway(gateway);
-        gateway = undefined;
-        disposeActivityBus(activityBus);
-        activityReports.dispose();
+  /**
+   * Hands a Discord-typed prompt to the session as user input. It is not
+   * awaited: an idle prompt resolves only after its whole run, and the gateway
+   * queue must keep handling messages (steering, `!!`) meanwhile. A prompt
+   * OMP refuses (e.g. abort or cost cap) is reported back to its sender.
+   */
+  function deliverPrompt(message: Message, text: string, deliverAs?: "steer"): void {
+    injectedQueue.push(text);
+    pi.sendUserMessage(text, deliverAs ? { deliverAs, attribution: "user" } : { attribution: "user" }).catch((error) => {
+      const queued = injectedQueue.indexOf(text);
+      if (queued !== -1) injectedQueue.splice(queued, 1);
+      if (!agentBusy && pendingReplyChannelId === message.channelId) {
+        pendingReplyChannelId = null;
+        pendingReplyUserId = null;
       }
-      connectNotify = null;
-      connectSetStatus = null;
-      isShuttingDown = false;
-      activeSessionId = null;
-      activeRoot = null;
-      return;
-    }
-    if (client) {
-      await deleteSessionChannel((_k, _v) => {});
-      await client.destroy().catch(() => {});
-      client = null;
-      activeConfig = null;
-      runtime.activeChannelId = null;
-      runtime.sessionChannelName = null;
-    }
-    disposeGateway(gateway);
-    gateway = undefined;
-    activityReports.dispose();
-    activeSessionId = null;
-    activeRoot = null;
-  });
+      const reason = formatErrorForDiscord(error instanceof Error ? error.message : String(error));
+      message
+        .reply({ content: `❌ Not delivered to the agent:\n${reason}`, allowedMentions: { parse: [] } })
+        .catch(() => {});
+    });
+  }
+
+  // Gateway messages are handled one at a time, in arrival order, across
+  // reconnects.
+  const gatewayMessages = new SerialQueue<Message>(buildMessageHandler(), "Discord message handler");
 
   function attachClientHandlers(target: Client): void {
-    if (!gateway || gateway.client !== target) {
-      gateway?.detachTransport();
-      const messages = gateway?.messages ?? new ReloadDispatcher<Message>();
-      const errors = gateway?.errors ?? new ReloadDispatcher<Error>();
-      const disconnects = gateway?.disconnects ?? new ReloadDispatcher<unknown>();
-      const onMessage = (message: Message) => { void messages.publish(message); };
-      const onError = (error: Error) => { void errors.publish(error); };
-      const onDisconnect = (event: unknown) => { void disconnects.publish(event); };
-      target.on("messageCreate", onMessage);
-      target.on("error", onError);
-      target.on("shardDisconnect", onDisconnect);
-      gateway = {
-        client: target,
-        messages,
-        errors,
-        disconnects,
-        detachTransport: () => {
-          target.off("messageCreate", onMessage);
-          target.off("error", onError);
-          target.off("shardDisconnect", onDisconnect);
-        },
-      };
-    }
-    gateway.messages.bind(buildMessageHandler());
-    gateway.errors.bind((err) => {
+    if (gateway?.client === target) return;
+    gateway?.detach();
+    const onMessage = (message: Message) => {
+      void gatewayMessages.publish(message);
+    };
+    const onError = (err: Error) => {
       console.error("[pi-discord-remote] Discord client error:", err);
       connectSetStatus?.("pi-discord-remote", colorStatus("⚠️ Discord: error", "error"));
-    });
-    gateway.disconnects.bind(() => {
+    };
+    const onDisconnect = () => {
       stopDiscordTyping();
       if (isShuttingDown) return;
       console.error("[pi-discord-remote] Discord WebSocket disconnected, starting reconnect…");
       connectSetStatus?.("pi-discord-remote", colorStatus("🔄 Discord: reconnecting…", "warning"));
       scheduleReconnect();
-    });
+    };
+    target.on("messageCreate", onMessage);
+    target.on("error", onError);
+    target.on("shardDisconnect", onDisconnect);
+    gateway = {
+      client: target,
+      detach: () => {
+        target.off("messageCreate", onMessage);
+        target.off("error", onError);
+        target.off("shardDisconnect", onDisconnect);
+      },
+    };
   }
-
-  function detachGatewayConsumers(): void {
-    gateway?.messages.detach();
-    gateway?.errors.detach();
-    gateway?.disconnects.detach();
-  }
-
-  function disposeGateway(handoff: GatewayHandoff | undefined): void {
-    if (!handoff) return;
-    handoff.detachTransport();
-    handoff.messages.dispose();
-    handoff.errors.dispose();
-    handoff.disconnects.dispose();
-  }
-
-  // Auto-connect removed — user must run /discord start explicitly.
 
   // ── Connect + channel-create helper ──────────────────────────────────────
 
   async function startClient(
     cfg: Config,
     cwd: string,
-    notifyFn: (msg: string, level: "success" | "error" | "warning" | "info") => void,
+    notifyFn: (msg: string, level: "info" | "warning" | "error") => void,
     setStatusFn: (key: string, val: string | undefined) => void,
   ): Promise<void> {
-    if (client) {
-      notifyFn("Already connected to Discord.", "warning");
+    if (client && activeConfig) {
+      // Already connected: apply edited live settings (allow-list, display
+      // names, echo, steer, reactions) without touching the connection.
+      activeConfig = refreshLiveConfig(activeConfig, cfg);
+      notifyFn("Already connected to Discord; live settings re-read from config.", "info");
       return;
     }
 
@@ -1784,6 +1530,12 @@ export default function (pi: ExtensionAPI) {
             : makeChannelName(cwd);
         try {
           const guild = await c.guilds.fetch(cfg.guildId);
+          // Stopped or replaced (e.g. by a session switch) while logging in:
+          // never create a channel nobody will close.
+          if (client !== operationClient) {
+            resolve();
+            return;
+          }
           let channel: TextChannel | null = null;
           let resumed = false;
 
@@ -1857,7 +1609,7 @@ export default function (pi: ExtensionAPI) {
               name: channelName,
               type: ChannelType.GuildText,
               ...(cfg.categoryId ? { parent: cfg.categoryId } : {}),
-              topic: `Pi session — ${cwd}`,
+              topic: `OMP session — ${cwd}`,
             });
             runtime.activeChannelId = newChannel.id;
             runtime.sessionChannelName = channelName;
@@ -1871,7 +1623,7 @@ export default function (pi: ExtensionAPI) {
             resumed
               ? `Reusing #${runtime.sessionChannelName} (static channel)`
               : `Connected as ${c.user.tag} → #${channelName}`,
-            "success",
+            "info",
           );
           connectSetStatus?.("pi-discord-remote", colorStatus(label, "success"));
         } catch (err) {
@@ -1887,6 +1639,10 @@ export default function (pi: ExtensionAPI) {
         resolve();
       });
     });
+
+    // A failed login skips the await below; the later timeout must not become
+    // an unhandled rejection.
+    readyPromise.catch(() => {});
 
     try {
       connectSetStatus?.("pi-discord-remote", colorStatus("💬 Discord: connecting…", "info"));
@@ -1911,14 +1667,15 @@ export default function (pi: ExtensionAPI) {
 
   // ── System prompt hint: advertise the active image destination ─────────
 
-  pi.on("before_agent_start", async (event, _ctx) => {
+  pi.on("before_agent_start", async (event) => {
     if (!client?.isReady()) return;
     const activeChannelId = runtime.activeChannelId ?? activeConfig?.channelId;
     if (!activeChannelId) return;
     return {
-      systemPrompt:
-        event.systemPrompt +
-        `\n\nActive Discord session channel ID: ${activeChannelId}. When using discord_send_image, pass this as channelId.`,
+      systemPrompt: [
+        ...event.systemPrompt,
+        `Active Discord session channel ID: ${activeChannelId}. When using discord_send_image, pass this as channelId.`,
+      ],
     };
   });
 
@@ -1930,6 +1687,8 @@ export default function (pi: ExtensionAPI) {
       "Send a single image to the active Discord session channel. " +
       "Use only when the user explicitly asks to send an image. " +
       "Provide exactly one source: local file path, URL, or base64.",
+    // Posts to Discord, so it needs write approval.
+    approval: "write",
     parameters: Type.Object({
       channelId: Type.Optional(Type.String()),
       path: Type.Optional(Type.String()),
@@ -1998,26 +1757,9 @@ export default function (pi: ExtensionAPI) {
 
   // ── Command ───────────────────────────────────────────────────────────────
 
-  // Internal target of Discord's !reload. Only command handlers can call
-  // ctx.reload(), so the bridge dispatches this via sendUserMessage.
-  pi.registerCommand("discord-reload", {
-    description: "Reload Pi (used by Discord !reload)",
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    handler: async (_args: any, ctx: any) => {
-      try {
-        await ctx.reload();
-      } catch (error) {
-        Reflect.deleteProperty(globalThis, RELOAD_ACK_KEY);
-        throw error;
-      }
-      return;
-    },
-  });
-
   pi.registerCommand("discord", {
-    description: "Control this Pi session from Discord (creates a new channel per session)",
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    handler: async (args: any, ctx: any) => {
+    description: "Control this OMP session from Discord (creates a new channel per session)",
+    handler: async (args, ctx) => {
       const parts = (args ?? "").trim().split(/\s+/);
       const cmd = parts[0] || "help";
 
@@ -2045,7 +1787,7 @@ export default function (pi: ExtensionAPI) {
             existing?.allowedUserIds?.join(", ") ?? "",
           );
           const allowedUserIds = allowedRaw
-            ? allowedRaw.split(",").map((s: string) => s.trim()).filter(Boolean)
+            ? allowedRaw.split(",").map((s) => s.trim()).filter(Boolean)
             : undefined;
 
           const cfg: Config = {
@@ -2057,7 +1799,7 @@ export default function (pi: ExtensionAPI) {
           };
 
           await saveConfig(cfg);
-          ctx.ui.notify(`Config saved → ${CONFIG_FILE}`, "success");
+          ctx.ui.notify(`Config saved → ${CONFIG_FILE}`, "info");
           break;
         }
 
@@ -2066,8 +1808,11 @@ export default function (pi: ExtensionAPI) {
           // Project overrides (.pi/discord-remote.json) win over the global
           // config — autoStart is the usual per-project key, but a project
           // can also pin its own categoryId/guildId here.
-          activeSessionId = ctx.sessionManager?.getSessionId?.() ?? null;
-          activeRoot = ctx.cwd;
+          if (ctx.agent.kind !== "main") {
+            ctx.ui.notify("Discord Remote connects only from the main session.", "warning");
+            return;
+          }
+          activeSessionId = ctx.sessionManager.getSessionId();
           const startEpoch = lifecycleEpoch;
           const cfg = await loadEffectiveConfig(ctx.cwd);
           if (startEpoch !== lifecycleEpoch) return;
@@ -2075,12 +1820,12 @@ export default function (pi: ExtensionAPI) {
             ctx.ui.notify("No config found. Run /discord setup first.", "error");
             return;
           }
-          await trackConnectionTransition(startClient(
+          await startClient(
             cfg,
             ctx.cwd,
             (msg, level) => ctx.ui.notify(msg, level),
             (key, val) => ctx.ui.setStatus(key, val),
-          ));
+          );
           break;
         }
 
@@ -2092,20 +1837,7 @@ export default function (pi: ExtensionAPI) {
             ctx.ui.notify("Not connected.", "warning");
             return;
           }
-          isShuttingDown = true;
-          clearReconnectTimer();
-          reconnectAttempt = 0;
-          reconnectFailed = false;
-          await deleteSessionChannel((key, val) => ctx.ui.setStatus(key, val));
-          await client.destroy().catch(() => {});
-          client = null;
-          disposeGateway(gateway);
-          gateway = undefined;
-          activeConfig = null;
-          runtime.activeChannelId = null;
-          runtime.sessionChannelName = null;
-          connectNotify = null;
-          connectSetStatus = null;
+          await disconnect((key, val) => ctx.ui.setStatus(key, val));
           ctx.ui.notify("Disconnected from Discord. Channel deleted.", "info");
           break;
         }
@@ -2150,7 +1882,7 @@ export default function (pi: ExtensionAPI) {
           try {
             const parsed = JSON.parse(edited) as Config;
             await saveConfig(parsed);
-            ctx.ui.notify("Config saved.", "success");
+            ctx.ui.notify("Config saved.", "info");
           } catch {
             ctx.ui.notify("Invalid JSON — config not saved.", "error");
           }

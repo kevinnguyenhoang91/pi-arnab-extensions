@@ -1,6 +1,6 @@
 # Operational notes
 
-How to get a Discord channel driving a pi session again: from scratch, or
+How to get a Discord channel driving an OMP session again: from scratch, or
 after things break. These notes complement the README's "Fork additions"
 section with day-to-day operations and diagnosis.
 
@@ -14,9 +14,9 @@ The local bot configuration lives in `~/.pi/agent/pi-discord-remote/config.json`
 **Reconnect after, say, a reboot** — nothing to prep:
 
 ```bash
-# 1. start pi (tmux/nohup if you want it to survive disconnects)
-pi
-# 2. inside pi:
+# 1. start omp (tmux/nohup if you want it to survive disconnects)
+omp
+# 2. inside omp:
 /discord start
 # 3. optional check
 /discord status
@@ -27,10 +27,11 @@ a turn in this session. `/discord stop` tears the channel down.
 
 ## If it's broken, diagnose in this order
 
-1. **Is the extension loaded?** In Pi, is `/discord` in the command list?
-   If not, check that the extension path in your launch command or settings
-   matches the [install guide](../../../docs/installation.md#discord-remote)
-   and start a new Pi session to verify it.
+1. **Is the extension loaded?** In OMP, is `/discord` in the command list?
+   If not, check that the `discord-remote` plugin feature is enabled (or the
+   `-e` path in your launch command is right) as described in the
+   [install guide](../../../docs/installation.md#discord-remote), then restart
+   `omp` to verify it.
 2. **Is the bot configured?** Check the token and server ID privately with
    `/discord open-config`; do not paste the file into a chat or issue.
    Check the numeric user IDs in `allowedUserIds` if you use an allow-list.
@@ -57,17 +58,20 @@ a turn in this session. `/discord stop` tears the channel down.
    - `Your user ID is not on the allow-list` → a username was pasted, not an
      ID. Right-click your own name in the member list → **Copy User ID**
      (needs Developer Mode on). Must be a 17–20 digit number. Then
-     `/discord stop` + `start` (config is snapshotted at connect).
-   - Bot offline in Discord → the pi session hosting it isn't running or the
-     extension was stopped. `/discord status` tells you.
+     `/discord start` again (while connected it re-reads live settings such
+     as `allowedUserIds`).
+   - Bot offline in Discord → the `omp` session hosting it isn't running, the
+     extension was stopped, or you switched to another session (`/new`,
+     `/resume`, a fork) without `autoStart`. `/discord status` tells you.
+   - Nothing happens in a subagent → expected: only the main session connects.
 
 ## Editing the fork
 
-Edit `packages/discord-remote/extensions/` and rebuild as described in the
-[install guide](../../../docs/installation.md#discord-remote). Verify a new
-interactive session before restarting any existing Discord-connected session.
-If you move the checkout, update the absolute extension path in your Pi
-settings or launch command.
+Edit `packages/discord-remote/extensions/`; OMP loads the TypeScript source
+directly. OMP loads extension code once per process, so restart `omp` to pick
+up a change (`/reload` does not reload extensions). Verify a new interactive
+session before restarting any existing Discord-connected session. If you load
+the entry with `omp -e` and move the checkout, update that absolute path.
 
 ## Fork feature flags (all opt-in, default off)
 
@@ -81,9 +85,9 @@ settings or launch command.
 - `steer: true` — Discord messages sent mid-turn are injected into the
   running turn (delivered before the agent's next LLM call), not dropped.
 - `autoStart: true` (per-project `.pi/discord-remote.json`) — connect
-  automatically for an interactive new/resumed/full-startup session in that
-  project. In-process `/reload` never auto-starts: it only preserves an
-  existing bridged connection and otherwise remains disconnected.
+  automatically when an interactive `omp` session starts in that project and
+  after `/new` or `/resume`; forks, subagents, and headless sessions never
+  auto-start.
 - `staticChannel: true` (same file) — keep the project's channel across
   sessions: 🔒 read-only (`@everyone` Send Messages deny) at session end,
   🔓 reused/unlocked by the next session. Needs **Manage Roles** on the bot.
@@ -95,53 +99,45 @@ Assistant output is append-only: each completed assistant message is posted
 at `message_end`, in transcript order. `agent_end` adds only the completion
 mention/divider footer, so steering messages cannot merge adjacent replies.
 Tool-call starts are posted as short emoji/path summaries; commands, search
-patterns, and tool results are never mirrored. Discord typing follows Pi's
+patterns, and tool results are never mirrored. Discord typing follows OMP's
 `Working` lifecycle (`turn_start` to `agent_end`) with an 8-second refresh.
 Subagents and optional `pi-background-tasks` jobs share immediate completion
 reporting and a combined `agent_end` running snapshot (🆕 new, ⏳ previously
 reported). Background jobs use ✅/❌/🛑 for completed/failed/killed states and
 are queried on demand over EventBus; either plugin can be absent without
 affecting the other activity reports. Aborted runs post `🛑 Agent interrupted`
-at `agent_settled`.
+when the run settles (`agent_end` without `willContinue`).
 
 See the README's "Fork additions" section for full descriptions.
 
 ## Possible follow-ups
 
-- **True abort (`!`-style interrupt)** — kill a running tool/turn on demand.
-  Blocked: pi exposes `ctx.abort()` only inside event-handler contexts, not
-  to the Discord message path. Candidate for an upstream pi feature request.
 - **Version indicator** — show git commit hash + commits-ahead in
   `/discord status`, derived at build time (no manual bumping).
-- **Hot-reload upstream issue** — pi's `/reload` keeps stale extension module
-  code (verified: no re-import even for auto-discovered extensions), so every
-  fork change needs a full pi restart. Worth reporting upstream.
 
 ## Borrowed ideas (from [discord_agent](https://github.com/jcl5m1/discord_agent), jcl5m1)
 
 Both projects bridge Discord to coding agents, but they solve different
-problems. **This fork** is a window into your live pi session — full context,
-tools, and extensions, because it runs inside pi itself. **discord_agent** is
+problems. **This fork** is a window into your live OMP session — full context,
+tools, and extensions, because it runs inside OMP itself. **discord_agent** is
 an independent, always-on harness that spawns agent CLI processes per
 message. Reach for it when you want:
 
 - Multiple independent agent instances running in parallel, each in its own
   channel and working directory, surviving restarts on their own
-- Agents that keep working without a pi (or any terminal) session running
+- Agents that keep working without an OMP (or any terminal) session running
 - Its built-in extras: WhatsApp mirroring, CI/webhook triggers, HTML→image
   rendering, rendered tables, per-agent file sharing, `/update` self-hosting
   plumbing (systemd, watchdog, uptime)
 
 Compared against discord_agent's feature set. Most of its slash commands
-exist because it has no native interface — pi's TUI already covers /model,
-/session, /login, resume. Candidates worth porting someday:
+exist because it has no native interface — OMP's TUI already covers /model,
+/session, /login, resume. Interrupt (`!!`) and model switching (`!model`) are
+already available as Discord control commands. Candidates worth porting
+someday:
 
-- **Stop button / typed `stop`** — true abort (same `ctx.abort()` context
-  blocker as above; a ⏹ button needs the same escape hatch, so it's one
-  feature)
-- **`/model` from Discord** — pi exposes `setModel`/`getModel` to extensions;
-  feasible, niche
-- **`/logs` to Discord** — post pi's recent errors on demand for phone
+- **Stop button** — a ⏹ button for the existing `!!` interrupt
+- **`/logs` to Discord** — post OMP's recent errors on demand for phone
   debugging
 
 Deliberately not ported: `/update` (auto-restarting the host process is

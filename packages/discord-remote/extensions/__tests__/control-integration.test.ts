@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createEventBus } from "@earendil-works/pi-coding-agent";
+import { createEventBus, type TestEventBus } from "./event-bus.js";
 
 const discord = vi.hoisted(() => {
   const channel = {
@@ -82,7 +82,7 @@ function createHarness(extension: typeof registerExtension = registerExtension) 
       commands.set(name, spec.handler);
     }),
     registerTool: vi.fn(),
-    sendUserMessage: vi.fn(),
+    sendUserMessage: vi.fn(async (_text: string, _options?: unknown) => {}),
     getThinkingLevel: vi.fn(() => thinking),
     setThinkingLevel: vi.fn((level: string) => { thinking = level; }),
     setModel: vi.fn(async () => true),
@@ -112,13 +112,13 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
     cwd: "/test-project",
     ui: { notify: vi.fn(), setStatus: vi.fn() },
     hasUI: true,
+    agent: { kind: "main", id: "Main", name: "main" },
     model: models[0],
     modelRegistry: {
       getAvailable: () => models,
       find: (provider: string, id: string) => models.find((m) => m.provider === provider && m.id === id),
     },
     abort: vi.fn(),
-    reload: vi.fn(async () => {}),
     sessionManager: {
       getSessionId: () => "session-1",
       getSessionFile: () => "/test-project/session.jsonl",
@@ -140,7 +140,7 @@ function incoming(content: string, authorId = "user-1") {
 }
 
 async function connect(harness: ReturnType<typeof createHarness>, ctx = makeCtx()) {
-  await harness.emit("session_start", { reason: "new" }, ctx);
+  await harness.emit("session_start", {}, ctx);
   await harness.command("discord", "start", ctx);
   const client = discord.instances[discord.instances.length - 1];
   return { client, ctx };
@@ -159,7 +159,7 @@ function replyText(message: ReturnType<typeof incoming>): string {
   return typeof payload === "string" ? payload : (payload?.content ?? "");
 }
 
-let sharedEventBus: ReturnType<typeof createEventBus>;
+let sharedEventBus: TestEventBus;
 
 beforeEach(() => {
   sharedEventBus = createEventBus();
@@ -170,8 +170,6 @@ beforeEach(() => {
 
 afterEach(() => {
   sharedEventBus.clear();
-  Reflect.deleteProperty(globalThis, Symbol.for("pi-discord-remote.reload-bridge"));
-  Reflect.deleteProperty(globalThis, Symbol.for("pi-discord-remote.reload-ack"));
   vi.mocked(loadEffectiveConfig).mockClear();
   vi.restoreAllMocks();
 });
@@ -196,10 +194,22 @@ describe("Discord control messages", () => {
     expect(replyText(unknown)).toMatch(/Unknown command/);
     expect(harness.pi.sendUserMessage).not.toHaveBeenCalled();
     await send(client, "hello there", undefined, false);
-    await vi.waitFor(() => expect(harness.pi.sendUserMessage).toHaveBeenCalledWith("[<@user-1>]: hello there"));
+    await vi.waitFor(() =>
+      expect(harness.pi.sendUserMessage).toHaveBeenCalledWith("[<@user-1>]: hello there", { attribution: "user" }),
+    );
   });
 
-  it("sets model and thinking through Pi's session APIs", async () => {
+  it("reports a prompt OMP refuses back to its sender and keeps handling messages", async () => {
+    const harness = createHarness();
+    const { client } = await connect(harness);
+    harness.pi.sendUserMessage.mockRejectedValueOnce(new Error("Prompt dropped: cost cap reached"));
+    const refused = await send(client, "spend more");
+    expect(replyText(refused)).toBe("❌ Not delivered to the agent:\n```\nPrompt dropped: cost cap reached\n```");
+    await send(client, "try again", undefined, false);
+    await vi.waitFor(() => expect(harness.pi.sendUserMessage).toHaveBeenCalledTimes(2));
+  });
+
+  it("sets model and thinking through the session APIs", async () => {
     const harness = createHarness();
     const { client } = await connect(harness);
     expect(replyText(await send(client, "!model opus"))).toContain("✅ Model set to anthropic/claude-opus-5-5");
@@ -223,50 +233,30 @@ describe("Discord control messages", () => {
     expect(harness.pi.setModel).not.toHaveBeenCalled();
   });
 
-  it("!reload dispatches the internal command immediately when idle", async () => {
-    const harness = createHarness();
-    const { client } = await connect(harness);
-    expect(replyText(await send(client, "!reload"))).toBe("🔄 Reloading…");
-    expect(harness.pi.sendUserMessage).toHaveBeenCalledOnce();
-    expect(harness.pi.sendUserMessage).toHaveBeenCalledWith("/discord-reload", { expandPromptTemplates: true });
-  });
-
-  it("!reload queues while busy and fires exactly once when the agent settles", async () => {
+  it("mirrors a paused Discord run's continuation and mentions the requester once it settles", async () => {
     const harness = createHarness();
     const { client, ctx } = await connect(harness);
-    await harness.emit("agent_start", {}, ctx);
-    expect(replyText(await send(client, "!reload"))).toContain("queued");
-    expect(harness.pi.sendUserMessage).not.toHaveBeenCalled();
-    await harness.emit("agent_settled", {}, ctx);
-    expect(harness.pi.sendUserMessage).toHaveBeenCalledOnce();
-    expect(harness.pi.sendUserMessage).toHaveBeenCalledWith("/discord-reload", { expandPromptTemplates: true });
-    await harness.emit("agent_start", {}, ctx);
-    await harness.emit("agent_settled", {}, ctx);
-    expect(harness.pi.sendUserMessage).toHaveBeenCalledOnce();
-  });
-
-  it("the internal command reloads, and the fresh runtime confirms in the channel", async () => {
-    const first = createHarness();
-    const { ctx } = await connect(first);
-    await send(discord.instances[discord.instances.length - 1], "!reload");
-    await first.command("discord-reload", "", ctx);
-    expect(ctx.reload).toHaveBeenCalledOnce();
-    await first.emit("session_shutdown", { reason: "reload" });
-
+    await send(client, "do the thing", undefined, false);
+    await vi.waitFor(() => expect(harness.pi.sendUserMessage).toHaveBeenCalledOnce());
     discord.channel.send.mockClear();
-    const second = createHarness();
-    await second.emit("session_start", { reason: "reload" }, makeCtx());
-    await vi.waitFor(() => expect(discord.channel.send).toHaveBeenCalledWith("✅ Reloaded."));
-    await second.emit("session_shutdown", { reason: "quit" });
-  });
+    const assistant = (text: string) => ({ message: { role: "assistant", content: [{ type: "text", text }] } });
 
-  it("does not confirm unrelated reloads and clears the marker when reload fails", async () => {
-    const harness = createHarness();
-    const ctx = makeCtx({ reload: vi.fn(async () => { throw new Error("nope"); }) });
-    const { client } = await connect(harness, ctx);
-    await send(client, "!reload");
-    await expect(harness.command("discord-reload", "", ctx)).rejects.toThrow("nope");
-    expect(Reflect.get(globalThis, Symbol.for("pi-discord-remote.reload-ack"))).toBeUndefined();
+    await harness.emit("agent_start", {}, ctx);
+    await harness.emit("message_end", assistant("part one"), ctx);
+    await harness.emit("agent_end", { messages: [], willContinue: true }, ctx);
+    // Still busy: a paused run has not settled.
+    expect(replyText(await send(client, "!status"))).toContain("**State:** busy");
+    await harness.emit("message_end", assistant("part two"), ctx);
+    await harness.emit("agent_end", { messages: [] }, ctx);
+
+    const divider = "────────────────────";
+    expect(discord.channel.send.mock.calls.map(([text]) => text)).toEqual([
+      "part one",
+      divider,
+      "part two",
+      `<@user-1> ${divider}`,
+    ]);
+    expect(replyText(await send(client, "!status"))).toContain("**State:** idle");
   });
 
   it("applies the allow-list before running control commands", async () => {

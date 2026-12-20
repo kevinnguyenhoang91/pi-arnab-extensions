@@ -34,7 +34,7 @@ export interface Config {
    * the default user: their messages are injected with no attribution prefix at all. */
   displayNames?: Record<string, string | null>;
   /** Mirror session activity that did NOT originate from Discord into the
-   * channel: prompts typed in the pi terminal, their tool-call labels, and
+   * channel: prompts typed in the OMP terminal, their tool-call labels, and
    * the assistant's replies (default: true; set false to mirror only
    * Discord-originated turns). */
   echo?: boolean;
@@ -46,8 +46,7 @@ export interface Config {
   /** Connect to Discord automatically when a new or resumed session starts
    * (default: false — connect only via /discord start). Intended
    * as a per-project opt-in in .pi/discord-remote.json, but honored in the
-   * global config too. Reloads are never auto-connected: the existing
-   * connection survives a reload. */
+   * global config too. Subagent and headless sessions never auto-connect. */
   autoStart?: boolean;
   /** Keep the session's Discord channel across sessions instead of deleting
    * it on session end: the channel is locked read-only with a closing
@@ -138,7 +137,7 @@ export async function loadEffectiveConfig(cwd: string | undefined): Promise<Conf
   }
 }
 
-/** Settings that take effect on a live connection and may be refreshed on /reload. */
+/** Settings that take effect on a live connection and are re-read by /discord start while connected. */
 const LIVE_CONFIG_KEYS = ["allowedUserIds", "reactions", "displayNames", "echo", "steer", "autoStart"] as const;
 
 /**

@@ -12,7 +12,18 @@
  * commands and resolution logic.
  */
 
-export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+/** OMP's thinking level, as accepted by `pi.setThinkingLevel`. */
+export type ControlThinkingLevel = Parameters<ExtensionAPI["setThinkingLevel"]>[0];
+
+/**
+ * Levels a control command may select, in display order. OMP types its levels
+ * as const-enum members whose runtime values are exactly these strings.
+ */
+export const THINKING_LEVELS: readonly ControlThinkingLevel[] = [
+  "off", "minimal", "low", "medium", "high", "xhigh", "max",
+] as ControlThinkingLevel[];
 
 /** Discord rejects messages over 2000 characters; stay comfortably below. */
 const MAX_REPLY_CHARS = 1800;
@@ -38,9 +49,7 @@ export interface ControlEnv {
   setModel(model: ControlModel): Promise<boolean>;
   currentThinking(): string;
   /** Applies a level and returns the level actually in effect (it may be clamped). */
-  setThinking(level: string): string;
-  /** Reloads now when idle, otherwise after the agent settles. */
-  requestReload(): "now" | "queued";
+  setThinking(level: ControlThinkingLevel): string;
   /** Aborts the running turn; false when nothing was running. */
   interrupt(): boolean;
   /**
@@ -118,7 +127,7 @@ export interface ControlOptions {
   /** Trigger of the interrupt command after the prefix (`!` gives `!!`, `stop` gives `/stop`). */
   interrupt: string;
   /** Commands to include; defaults to all except `compact`, which a transport has to ask for. */
-  include?: readonly ("help" | "status" | "model" | "thinking" | "reload" | "interrupt" | "compact")[];
+  include?: readonly ("help" | "status" | "model" | "thinking" | "interrupt" | "compact")[];
 }
 
 export const DISCORD_CONTROL_OPTIONS: ControlOptions = { prefix: "!", interrupt: "!" };
@@ -182,27 +191,17 @@ export function createControlCommands(o: ControlOptions = DISCORD_CONTROL_OPTION
     usage: `${p}thinking [${THINKING_LEVELS.join("|")}]`,
     description: "Show or set the thinking level for this session",
     run(args, env) {
-      const level = args.trim().toLowerCase();
-      if (!level) return `Thinking level: ${env.currentThinking()}`;
-      if (!(THINKING_LEVELS as readonly string[]).includes(level)) {
-        return `❌ Unknown thinking level \`${level}\`. Choose one of: ${THINKING_LEVELS.join(", ")}.`;
+      const requested = args.trim().toLowerCase();
+      if (!requested) return `Thinking level: ${env.currentThinking()}`;
+      const level = THINKING_LEVELS.find((candidate) => candidate === requested);
+      if (!level) {
+        return `❌ Unknown thinking level \`${requested}\`. Choose one of: ${THINKING_LEVELS.join(", ")}.`;
       }
-      if (env.isBusy()) return "⏳ The agent is busy; send `${p}${o.interrupt}` to interrupt first, then change the thinking level.";
+      if (env.isBusy()) return `⏳ The agent is busy; send \`${p}${o.interrupt}\` to interrupt first, then change the thinking level.`;
       const effective = env.setThinking(level);
       return effective === level
         ? `✅ Thinking level set to ${effective}.`
         : `✅ Thinking level set to ${effective} (${level} is not supported by the current model).`;
-    },
-  };
-
-  const reload: ControlCommand = {
-    name: "reload",
-    usage: `${p}reload`,
-    description: "Reload extensions, skills, and prompts (waits for the agent to finish if busy)",
-    run(_args, env) {
-      return env.requestReload() === "now"
-        ? "🔄 Reloading…"
-        : `⏳ The agent is busy; reload is queued and will run when it finishes. Send \`${p}${o.interrupt}\` to interrupt instead.`;
     },
   };
 
@@ -238,8 +237,8 @@ export function createControlCommands(o: ControlOptions = DISCORD_CONTROL_OPTION
       ].join("\n"),
   };
 
-  const all = { help, status, model, thinking, reload, compact, interrupt };
-  const order = ["help", "status", "model", "thinking", "reload", "compact", "interrupt"] as const;
+  const all = { help, status, model, thinking, compact, interrupt };
+  const order = ["help", "status", "model", "thinking", "compact", "interrupt"] as const;
   return order.filter((name) => (o.include ? o.include.includes(name) : name !== "compact")).map((name) => all[name]);
 }
 

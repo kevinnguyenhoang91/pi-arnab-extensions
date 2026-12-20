@@ -25,7 +25,6 @@ function makeEnv(overrides: Partial<ControlEnv> = {}): ControlEnv & { calls: str
     setModel: vi.fn(async (m) => { calls.push(`setModel:${m.ref}`); return true; }),
     currentThinking: () => "medium",
     setThinking: vi.fn((level) => { calls.push(`setThinking:${level}`); return level; }),
-    requestReload: vi.fn(() => { calls.push("reload"); return "now" as const; }),
     interrupt: vi.fn(() => { calls.push("interrupt"); return true; }),
     ...overrides,
   };
@@ -42,7 +41,7 @@ describe("control message detection and routing", () => {
 
   it("rejects unmatched ! messages with an error instead of passing them through", async () => {
     const env = makeEnv();
-    for (const text of ["!bogus", "!", "!!!", "!/reload", "!important note"]) {
+    for (const text of ["!bogus", "!", "!!!", "!reload", "!important note"]) {
       const reply = await runControlMessage(text, env);
       expect(reply).toMatch(/^❌ Unknown command/);
       expect(reply).toContain("!help");
@@ -145,21 +144,15 @@ describe("!thinking", () => {
     expect(await runControlMessage("!thinking loud", env)).toMatch(/^❌ Unknown thinking level/);
     const clamped = makeEnv({ setThinking: () => "high" });
     expect(await runControlMessage("!thinking max", clamped)).toContain("max is not supported");
-    expect(await runControlMessage("!thinking low", makeEnv({ isBusy: () => true }))).toContain("busy");
+    const busy = await runControlMessage("!thinking low", makeEnv({ isBusy: () => true }));
+    expect(busy).toContain("busy");
+    // The interrupt hint must be rendered, not left as a template placeholder.
+    expect(busy).toContain("`!!`");
+    expect(busy).not.toContain("${");
   });
 });
 
-describe("!reload and !status", () => {
-  it("distinguishes immediate and queued reloads", async () => {
-    expect(await runControlMessage("!reload", makeEnv())).toBe("🔄 Reloading…");
-    const queued = makeEnv({ requestReload: () => "queued" });
-    const reply = await runControlMessage("!reload", queued);
-    expect(reply).toContain("queued");
-    // The interrupt hint must be rendered, not left as a template placeholder.
-    expect(reply).toContain("`!!`");
-    expect(reply).not.toContain("${");
-  });
-
+describe("!status", () => {
   it("returns status lines", async () => {
     expect(await runControlMessage("!status", makeEnv())).toBe("**Model:** anthropic/claude-sonnet-5-5\n**State:** idle");
   });
@@ -175,7 +168,7 @@ describe("resolveModel", () => {
 });
 
 describe("slash-prefixed registry (web UI)", () => {
-  const WEB = createControlCommands({ prefix: "/", interrupt: "stop", include: ["help", "model", "thinking", "reload", "interrupt"] });
+  const WEB = createControlCommands({ prefix: "/", interrupt: "stop", include: ["help", "model", "thinking", "interrupt"] });
   const run = (text: string, env = makeEnv()) => runControlMessage(text, env, WEB, "/");
 
   it("recognises only a plain command word right after the slash", () => {
@@ -196,7 +189,7 @@ describe("slash-prefixed registry (web UI)", () => {
     expect(help).not.toContain("!");
     expect(help).not.toContain("/status");
     expect(await run("/status")).toContain("Unknown command `/status`");
-    expect(await run("/reload", makeEnv({ requestReload: () => "queued" }))).toContain("`/stop`");
+    expect(await run("/thinking high", makeEnv({ isBusy: () => true }))).toContain("`/stop`");
   });
 
   it("runs commands through the same environment", async () => {

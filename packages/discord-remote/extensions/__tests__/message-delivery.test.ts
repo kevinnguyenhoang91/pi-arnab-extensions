@@ -89,7 +89,7 @@ function createHarness() {
       commandHandler = spec.handler;
     }),
     registerTool: vi.fn(),
-    sendUserMessage: vi.fn(),
+    sendUserMessage: vi.fn(async () => {}),
   };
 
   registerExtension(pi as any);
@@ -100,6 +100,8 @@ function createHarness() {
       await commandHandler("start", {
         cwd: "/test-project",
         ui: { notify: vi.fn(), setStatus: vi.fn() },
+        agent: { kind: "main" },
+        sessionManager: { getSessionId: () => "session-1" },
       });
     },
     async emit(name: string, event: any = {}) {
@@ -219,6 +221,12 @@ function customMessage(customType: string, content: unknown, display = true, det
 }
 
 const DIVIDER = "────────────────────";
+/** agent_end of a settled run. */
+const RUN_END = { messages: [] };
+/** agent_end of a loop whose run continues (e.g. an automatic retry). */
+const LOOP_PAUSE = { messages: [], willContinue: true };
+/** agent_end of a run the user interrupted. */
+const RUN_ABORTED = { messages: [{ role: "assistant", content: [], stopReason: "aborted" }] };
 
 describe("append-only transcript delivery", () => {
   beforeEach(() => {
@@ -331,7 +339,7 @@ describe("append-only transcript delivery", () => {
       "C: after steering",
     ]);
 
-    await harness.emit("agent_end");
+    await harness.emit("agent_end", RUN_END);
     expect(discord.sent).toEqual([
       "A: before steering",
       `🖥️ **Terminal**: B: steering message\n\n${DIVIDER}`,
@@ -369,7 +377,7 @@ describe("append-only transcript delivery", () => {
     await vi.advanceTimersByTimeAsync(8_000);
     expect(discord.channel.sendTyping).toHaveBeenCalledTimes(3);
 
-    await harness.emit("agent_end");
+    await harness.emit("agent_end", RUN_END);
     await vi.advanceTimersByTimeAsync(16_000);
     expect(discord.channel.sendTyping).toHaveBeenCalledTimes(3);
   });
@@ -380,13 +388,12 @@ describe("append-only transcript delivery", () => {
     await harness.start();
 
     await harness.emit("agent_start");
-    await harness.emit("agent_end");
-    await harness.emit("agent_settled", { aborted: false });
+    await harness.emit("agent_end", LOOP_PAUSE);
+    await harness.emit("agent_end", RUN_END);
     expect(discord.sent).toEqual([]);
 
     await harness.emit("agent_start");
-    await harness.emit("agent_end");
-    await harness.emit("agent_settled", { aborted: true });
+    await harness.emit("agent_end", RUN_ABORTED);
     expect(discord.sent).toEqual(["🛑 Agent interrupted"]);
   });
 
@@ -402,17 +409,14 @@ describe("append-only transcript delivery", () => {
 
       await harness.emit("agent_start");
       await harness.emit("message_end", errorMessage());
-      await harness.emit("agent_end");
-      await harness.emit("agent_start");
+      await harness.emit("agent_end", LOOP_PAUSE);
       await harness.emit("message_end", errorMessage());
-      await harness.emit("agent_end");
-      await harness.emit("agent_start");
+      await harness.emit("agent_end", LOOP_PAUSE);
       await harness.emit("message_end", textMessage("assistant", "Fine now"));
-      await harness.emit("agent_end");
-      await harness.emit("agent_settled", { aborted: false });
+      await harness.emit("agent_end", RUN_END);
 
       expect(discord.sent).toEqual([
-        "⚠️ Provider error (Pi may retry automatically):\n```\n500: server_error\n```",
+        "⚠️ Provider error (OMP may retry automatically):\n```\n500: server_error\n```",
         "✅ Recovered after 2 provider errors.",
       ]);
     });
@@ -424,19 +428,17 @@ describe("append-only transcript delivery", () => {
 
       await harness.emit("agent_start");
       await harness.emit("message_end", errorMessage("overloaded"));
-      await harness.emit("agent_end");
-      await harness.emit("agent_settled", { aborted: false });
+      await harness.emit("agent_end", RUN_END);
 
       expect(discord.sent).toEqual([
-        "⚠️ Provider error (Pi may retry automatically):\n```\noverloaded\n```",
+        "⚠️ Provider error (OMP may retry automatically):\n```\noverloaded\n```",
         "❌ Run failed after 1 provider error:\n```\noverloaded\n```",
       ]);
 
       // State is reset: a later clean run posts nothing extra.
       discord.sent.length = 0;
       await harness.emit("agent_start");
-      await harness.emit("agent_end");
-      await harness.emit("agent_settled", { aborted: false });
+      await harness.emit("agent_end", RUN_END);
       expect(discord.sent).toEqual([]);
     });
 
@@ -447,8 +449,7 @@ describe("append-only transcript delivery", () => {
 
       await harness.emit("agent_start");
       await harness.emit("message_end", errorMessage());
-      await harness.emit("agent_end");
-      await harness.emit("agent_settled", { aborted: true });
+      await harness.emit("agent_end", RUN_ABORTED);
 
       expect(discord.sent).toHaveLength(2);
       expect(discord.sent[1]).toBe("🛑 Agent interrupted");
@@ -463,7 +464,7 @@ describe("append-only transcript delivery", () => {
       await harness.emit("message_end", errorMessage("@everyone ```boom```"));
 
       expect(discord.sent[0]).toBe(
-        "⚠️ Provider error (Pi may retry automatically):\n```\n@everyone '''boom'''\n```",
+        "⚠️ Provider error (OMP may retry automatically):\n```\n@everyone '''boom'''\n```",
       );
     });
   });
@@ -524,9 +525,9 @@ describe("append-only transcript delivery", () => {
     });
 
     await harness.emit("agent_start");
-    await harness.emit("agent_end");
+    await harness.emit("agent_end", RUN_END);
     await harness.emit("agent_start");
-    await harness.emit("agent_end");
+    await harness.emit("agent_end", RUN_END);
 
     expect(discord.sent).toEqual([
       DIVIDER,
@@ -564,9 +565,9 @@ describe("append-only transcript delivery", () => {
     ]);
 
     await harness.emit("agent_start");
-    await harness.emit("agent_end");
+    await harness.emit("agent_end", RUN_END);
     await harness.emit("agent_start");
-    await harness.emit("agent_end");
+    await harness.emit("agent_end", RUN_END);
 
     expect(discord.sent).toEqual([
       DIVIDER,
@@ -605,7 +606,7 @@ describe("append-only transcript delivery", () => {
     });
 
     await harness.emit("agent_start");
-    await harness.emit("agent_end");
+    await harness.emit("agent_end", RUN_END);
 
     expect(discord.sent).toEqual([
       DIVIDER,
@@ -636,7 +637,7 @@ describe("append-only transcript delivery", () => {
     });
 
     await harness.emit("agent_start");
-    await harness.emit("agent_end");
+    await harness.emit("agent_end", RUN_END);
 
     expect(discord.sent).toEqual([
       DIVIDER,
@@ -654,7 +655,7 @@ describe("append-only transcript delivery", () => {
     });
 
     await harness.emit("agent_start");
-    await harness.emit("agent_end");
+    await harness.emit("agent_end", RUN_END);
 
     expect(discord.sent).toEqual([
       DIVIDER,
@@ -670,7 +671,7 @@ describe("append-only transcript delivery", () => {
     ]);
 
     await harness.emit("agent_start");
-    await harness.emit("agent_end");
+    await harness.emit("agent_end", RUN_END);
 
     expect(discord.sent).toEqual([]);
   });
@@ -773,7 +774,7 @@ describe("append-only transcript delivery", () => {
     await harness.emit("agent_start");
 
     await harness.emit("message_end", textMessage("assistant", "  \n"));
-    await harness.emit("agent_end");
+    await harness.emit("agent_end", RUN_END);
 
     expect(discord.sent).toEqual([]);
   });
