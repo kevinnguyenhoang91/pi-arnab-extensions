@@ -1,4 +1,4 @@
-// Keep arbitrary JavaScript regular expressions off Pi's main loop. Stream rows
+// Keep arbitrary JavaScript regular expressions off the agent's main thread. Stream rows
 // from one read-only snapshot rather than cloning the full history into a worker.
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";

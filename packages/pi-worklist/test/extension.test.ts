@@ -4,26 +4,27 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { createEventBus } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import worklistExtension from "../src/index.ts";
 import type { Registration, Resolution } from "../src/identity.ts";
+import { eventBus } from "./event-bus.ts";
 
-function instance(id: string, hasUI = true) {
-	const events = createEventBus();
+function instance(id: string, hasUI = true, kind: "main" | "sub" = "main") {
+	const events = eventBus();
+	const session = { id };
 	const tools = new Map<string, ToolDefinition>();
 	const lifecycle = new Map<string, (event: object, context: unknown) => Promise<void>>();
 	const notices: string[] = [];
 	const warnings: string[] = [];
 	const commands: string[] = [];
 	const ctx = {
-		sessionManager: { getSessionId: () => id }, hasUI,
+		sessionManager: { getSessionId: () => session.id }, hasUI, agent: { kind },
 		ui: { notify(message: string, level: string) { assert.equal(level, "warning"); warnings.push(message); } },
 	} as unknown as Parameters<ToolDefinition["execute"]>[4];
 	worklistExtension({
 		events,
 		getAllTools: () => [...tools.values()],
-		getCommands: () => commands.map((name) => ({ name })),
+		getCommands: () => commands.map((name) => ({ name, source: "extension" })),
 		registerCommand(name: string) { commands.push(name); },
 		registerTool(tool: ToolDefinition) { assert.ok(!tools.has(tool.name)); tools.set(tool.name, tool); },
 		on(event: string, handler: (event: object, context: unknown) => Promise<void>) { lifecycle.set(event, handler); },
@@ -35,15 +36,20 @@ function instance(id: string, hasUI = true) {
 	} as unknown as ExtensionAPI);
 	return {
 		events, notices, tools, commands, warnings,
-		start: () => lifecycle.get("session_start")!({}, ctx),
-		stop: () => lifecycle.get("session_shutdown")!({}, ctx),
+		start: () => lifecycle.get("session_start")!({ type: "session_start" }, ctx),
+		stop: () => lifecycle.get("session_shutdown")!({ type: "session_shutdown" }, ctx),
+		/** `/new`, `/resume` or a fork moves this runtime to `next`; the same id re-opens the session. */
+		switchTo(next: string, event: "session_switch" | "session_branch" = "session_switch") {
+			session.id = next;
+			return lifecycle.get(event)!({ type: event, reason: "resume", previousSessionFile: undefined }, ctx);
+		},
 		async call(name: string, params: object) {
 			const tool = tools.get(name)!;
 			const response = await tool.execute("fixture", params, undefined, undefined, ctx);
-			assert.ok(!JSON.stringify(response).includes(id), "internal session IDs are not exposed");
+			assert.ok(!JSON.stringify(response).includes(session.id), "internal session IDs are not exposed");
 			return response.details;
 		},
-		summary(sessionId = id) {
+		summary(sessionId = session.id) {
 			let result: unknown;
 			events.emit("pi-worklist:request:v1", { sessionId, respond: (data: unknown) => { result = data; } });
 			return result;
@@ -61,10 +67,11 @@ test("a loaded provider keeps every task name and the Console; Worklist never op
 		await rm(dir, { recursive: true, force: true });
 	});
 	const timer = t.mock.method(globalThis, "setInterval");
-	for (const name of ["TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "tasks", "tasks:1"]) {
+	for (const name of ["TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "tasks"]) {
 		const app = instance("private-session");
 		const legacy = name === "TaskCreate";
-		const existing = { name, sourceInfo: { source: legacy ? "npm:@tintinweb/pi-tasks" : "other" } } as unknown as ToolDefinition;
+		const path = legacy ? "/home/u/.omp/plugins/node_modules/@tintinweb/pi-tasks/src/index.ts" : "/home/u/other/index.ts";
+		const existing = { name, sourceInfo: { path, source: "extension", scope: "user", origin: "package" } } as unknown as ToolDefinition;
 		if (name.startsWith("Task")) app.tools.set(name, existing);
 		else app.commands.push(name);
 		let lookups = 0;
@@ -76,7 +83,7 @@ test("a loaded provider keeps every task name and the Console; Worklist never op
 		assert.equal(app.tools.size + app.commands.length, 1);
 		if (app.tools.size) assert.equal(app.tools.get(name), existing);
 		assert.equal(app.warnings.length, 1);
-		assert.match(app.warnings[0]!, /pi config.*\/reload/);
+		assert.match(app.warnings[0]!, /\/extensions.*restart omp/);
 		assert.ok(app.warnings[0]!.includes(name.startsWith("Task") ? name : "/tasks"));
 		if (legacy) assert.match(app.warnings[0]!, /@tintinweb\/pi-tasks/);
 		await app.stop();
@@ -115,9 +122,9 @@ test("registered-after-start sessions receive delegated work, show open-only sum
 	let unavailable = false;
 	for (const runtime of [a, b]) {
 		runtime.events.on("pi-agentic-team:resolve:v1", (data) => {
-			const { respond } = data as { respond: (value: Promise<Resolution>) => void };
+			const { sessionId, respond } = data as { sessionId: string; respond: (value: Promise<Resolution>) => void };
 			respond(unavailable && runtime === b ? Promise.reject(new Error("busy")) :
-				Promise.resolve({ self: runtime === b ? agent : null, agents: [agent] }));
+				Promise.resolve({ self: sessionId === agent.sessionId ? agent : null, agents: [agent] }));
 		});
 	}
 	b.events.emit("pi-agentic-team:identity-changed:v1", { sessionId: agent.sessionId });
@@ -136,9 +143,14 @@ test("registered-after-start sessions receive delegated work, show open-only sum
 	assert.equal(summary.details[0]?.id, "2");
 	assert.ok(Number.isFinite(Date.parse(summary.details[0]?.createdAt ?? "")));
 	assert.equal(b.notices.length, 1);
-	await b.stop();
-	assert.equal(b.summary(), undefined);
-	await b.start();
+	await b.switchTo("session-b-private");
+	await tick();
+	assert.equal(b.notices.length, 1, "re-opening the same session keeps delivery running without replay");
+	assert.ok(b.summary());
+	await b.switchTo("session-b-new");
+	assert.equal(b.summary("session-b-private"), undefined, "the session left behind no longer answers");
+	assert.deepEqual(b.summary(), { open: 0, breakdown: { inProgress: 0, pending: 0, blocked: 0 }, items: [] }, "a new session starts with its own list");
+	await b.switchTo("session-b-private", "session_branch");
 	assert.deepEqual(b.commands, ["tasks"], "a reused runtime does not register twice");
 	assert.deepEqual(b.warnings, []);
 	await tick();
@@ -154,10 +166,41 @@ test("registered-after-start sessions receive delegated work, show open-only sum
 	await a.call("TaskCreate", { subject: "After restart", assignee: agent.agentId });
 	unavailable = true;
 	const errors = t.mock.method(console, "error", () => undefined);
-	await b.start();
+	const restarted = instance("session-b-private");
+	t.after(() => restarted.stop());
+	restarted.events.on("pi-agentic-team:resolve:v1", (data) => {
+		const { respond } = data as { respond: (value: Promise<Resolution>) => void };
+		respond(unavailable ? Promise.reject(new Error("busy")) : Promise.resolve({ self: agent, agents: [agent] }));
+	});
+	await restarted.start();
 	assert.equal(errors.mock.callCount(), 1);
-	assert.equal(b.notices.length, 1);
+	assert.equal(restarted.notices.length, 0);
 	unavailable = false;
 	await tick();
-	assert.match(b.notices[1]!, /After restart/, "startup retries even with no incoming tool call");
+	assert.match(restarted.notices[0]!, /After restart/, "startup retries even with no incoming tool call");
+});
+
+test("a subagent session registers nothing, opens no storage and delivers nothing", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "worklist-subagent-"));
+	const prior = process.env.PI_WORKLIST_DIR;
+	process.env.PI_WORKLIST_DIR = dir;
+	t.after(async () => {
+		if (prior === undefined) delete process.env.PI_WORKLIST_DIR;
+		else process.env.PI_WORKLIST_DIR = prior;
+		await rm(dir, { recursive: true, force: true });
+	});
+	const timer = t.mock.method(globalThis, "setInterval");
+	const sub = instance("subagent-session", true, "sub");
+	let lookups = 0;
+	sub.events.on("pi-agentic-team:resolve:v1", () => { lookups++; });
+	await sub.start();
+	await sub.switchTo("subagent-session-2");
+	sub.events.emit("pi-agentic-team:identity-changed:v1", { sessionId: "subagent-session-2" });
+	assert.equal(sub.tools.size + sub.commands.length, 0);
+	assert.equal(sub.summary(), undefined);
+	assert.equal(lookups, 0);
+	assert.equal(timer.mock.callCount(), 0);
+	assert.deepEqual(sub.warnings, []);
+	assert.deepEqual(await readdir(dir), []);
+	await sub.stop();
 });

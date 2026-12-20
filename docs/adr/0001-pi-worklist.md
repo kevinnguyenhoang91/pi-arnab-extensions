@@ -39,9 +39,9 @@ see.
 
 ### Ownership survives changes in team registration
 
-Use Pi's session ID internally. Resuming the same saved session retains that ID;
+Use the host session ID internally. Resuming the same saved session retains that ID;
 a new session or fork normally gets a new one. A team agent UUID identifies a
-registration that can outlive a particular Pi session. Do not invent a third
+registration that can outlive a particular session. Do not invent a third
 public or internal worklist ID for an agent.
 
 Record the session ID and, when known, the team UUID for each role: creator,
@@ -65,7 +65,7 @@ the team UUID when associated, not by a match on **either** historical ID.
 Refresh bindings idempotently and reconcile changes transactionally. A session
 joining a team is not a user-run migration.
 
-**Never expose Pi session IDs through worklist tools**, including tool details,
+**Never expose session IDs through worklist tools**, including tool details,
 errors, history, or cursors. Accept team UUIDs for explicit agent references.
 Use `self` for the caller and a descriptive label for an unregistered peer.
 Registered names and optional Console aliases are display information, not
@@ -105,7 +105,7 @@ text shown to the model.
 
 Persist `pending`, `in_progress`, `completed`, or `cancelled`. The last two are
 closed. Remove closed tasks from **all standard views** immediately, including
-`TaskList()`, the Pi task view and the Console's per-agent task panel. Keep the
+`TaskList()`, the `/tasks` view and the Console's per-agent task panel. Keep the
 records, relationships and events. No deletion command or automatic cleanup.
 Reopen by setting an open status; preserve prior outcomes in history.
 
@@ -189,7 +189,7 @@ A dashboard is not required for the initial release.
   events and notifications. SQLite gives us transactions without a database
   service, at the cost of needing a reader for manual inspection.
 - **Session-only ownership** loses continuity when a registration moves.
-  **Team-only ownership** excludes standalone Pi. Recording both adds binding
+  **Team-only ownership** excludes standalone sessions. Recording both adds binding
   logic but supports both workflows.
 - Keep goals, project hierarchies, role-based management, deletion and retention
   policy out of this decision. Implementers own schema details, SQLite runtime

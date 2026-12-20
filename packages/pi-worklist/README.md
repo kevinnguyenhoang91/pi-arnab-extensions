@@ -6,21 +6,32 @@ work without registering. With [Agentic Team](../agentic-team/README.md), you
 can delegate to a teammate and receive their result. The optional
 [Team Console](../pi-team-console/README.md) shows open work next to each agent.
 
-## Already using pi-tasks?
+OMP's built-in `todo` list is unrelated: it tracks the current session's steps
+and is not shared.
 
-If another provider has registered `TaskCreate`, `TaskList`, `TaskGet`,
+## Another task provider?
+
+If another extension has registered `TaskCreate`, `TaskList`, `TaskGet`,
 `TaskUpdate` or `/tasks` at startup, Worklist warns and stays off. It doesn't
 open its database or deliver notifications. Your existing provider keeps working.
-[Choose which provider to keep](../../docs/installation.md#choose-a-task-provider).
-Switching doesn't import or change `pi-tasks` files.
+To switch, disable one of the two in `/extensions` and restart `omp`
+([installation](../../docs/installation.md)). Switching doesn't import or change
+the other provider's files.
+
+## Sessions and subagents
+
+Worklist follows the session you are in: after `/new`, `/resume` or a fork, your
+list and notifications are those of the session now open. Subagents started with
+OMP's `task` tool don't get the task tools or notifications; the main session
+owns the work.
 
 ## Try it separately
 
-From the repository root, after `npm install`, use Node.js 22.19 or newer and a
-fresh directory to try Worklist without loading your other extensions:
+From the repository root, after `npm install`, use a fresh directory to try
+Worklist without loading your other extensions:
 
 ```bash
-PI_WORKLIST_DIR="$(mktemp -d)" pi --no-extensions -e ./packages/pi-worklist/src/index.ts
+PI_WORKLIST_DIR="$(mktemp -d)" omp --no-extensions -e ./packages/pi-worklist/src/index.ts
 ```
 
 For regular use, omit the temporary directory. By default, the

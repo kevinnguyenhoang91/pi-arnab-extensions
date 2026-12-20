@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Value } from "typebox/value";
+import { OmpErrors } from "@oh-my-pi/omptype";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 
 import type { TaskDetail, Worklist } from "../src/api.ts";
 import { registerWorklistTools } from "../src/tools.ts";
@@ -49,10 +49,11 @@ function fixture(hasUI = true) {
 		assert.ok(spec, `missing ${name}`);
 		return spec;
 	}
-	async function call(name: string, params: unknown, prepare = true) {
+	/** As the host does: the schema validates the raw arguments, then execute sees them unchanged. */
+	async function call(name: string, params: unknown) {
 		const spec = tool(name);
-		const args = prepare && spec.prepareArguments ? spec.prepareArguments(params) : params;
-		return spec.execute("fixture", args, undefined, undefined, ctx as ExtensionToolContext);
+		assert.ok(valid(spec.parameters, params), `${name} schema refuses ${JSON.stringify(params)}`);
+		return spec.execute("fixture", params, undefined, undefined, ctx);
 	}
 	async function showTasks() {
 		const command = commands.get("tasks");
@@ -60,6 +61,12 @@ function fixture(hasUI = true) {
 		await command.handler("", ctx as ExtensionCommandContext);
 	}
 	return { tools, commands, service, call, tool, showTasks, notify };
+}
+
+/** omptype schemas are callable: the value back when it validates, otherwise the errors. */
+function valid(schema: ToolDefinition["parameters"], value: unknown): boolean {
+	assert.ok(typeof schema === "function", "an omptype schema, not raw JSON Schema");
+	return !(schema(value) instanceof OmpErrors);
 }
 
 function text(result: Awaited<ReturnType<ToolDefinition["execute"]>>): string {
@@ -71,6 +78,8 @@ function text(result: Awaited<ReturnType<ToolDefinition["execute"]>>): string {
 test("registers only the four tools and /tasks, with delegation guidance", () => {
 	const { tools, commands, tool } = fixture();
 	assert.deepEqual([...tools.keys()].sort(), ["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"]);
+	assert.deepEqual(Object.fromEntries([...tools].map(([name, spec]) => [name, spec.approval])),
+		{ TaskCreate: "write", TaskList: "read", TaskGet: "read", TaskUpdate: "write" }, "reads run alongside other calls; writes wait their turn");
 	assert.deepEqual([...commands.keys()], ["tasks"]);
 	for (const name of ["TaskCreate", "TaskUpdate"]) assert.match(tool(name).description, /notifies.*wake/);
 	assert.match(tool("TaskUpdate").description, /without calling TaskGet.*result.*complete or cancel/);
@@ -144,14 +153,14 @@ test("TaskGet can inspect a closed task and opt in to history", async () => {
 	assert.match(JSON.parse(text(oversized)).warning, /Retry without history/);
 });
 
-test("rejects invalid IDs and identity forms before Pi coercion and before the service call", async () => {
+test("invalid IDs and identity forms pass the schema untouched and get the tool's own error before the service call", async () => {
 	const { call, service, tool } = fixture();
 	for (const taskId of [0, -1, 1.5, "0", "T#0", "1.0", "1e3", "0x10", " 8", "T#8x", "T#8\n", "9007199254740992", true, null, [7]]) {
 		await assert.rejects(call("TaskGet", { taskId }), /taskId: use a positive integer/);
 	}
 	await assert.rejects(call("TaskUpdate", { taskId: 7, addBlockedBy: "T#8" }), /addBlockedBy: use an array/);
 	await assert.rejects(call("TaskUpdate", { taskId: 7, removeBlockedBy: ["T#-8"] }), /removeBlockedBy: use a positive integer/);
-	await assert.rejects(call("TaskCreate", { subject: "Review", blockedBy: ["1e3"] }, false), /blockedBy: use a positive integer/);
+	await assert.rejects(call("TaskCreate", { subject: "Review", blockedBy: ["1e3"] }), /blockedBy: use a positive integer/);
 	for (const field of ["assignee", "createdBy"]) {
 		for (const value of [agentId, "someone", [], ["self"], [agentId, "someone"], null]) {
 			await assert.rejects(call("TaskList", { [field]: value }), new RegExp(`^Error: ${field}: use`));
@@ -159,18 +168,19 @@ test("rejects invalid IDs and identity forms before Pi coercion and before the s
 	}
 	for (const assignee of ["all", "someone", [agentId], null]) {
 		await assert.rejects(call("TaskCreate", { subject: "Review", assignee }), /assignee: use "self" or one team UUID/);
-		await assert.rejects(call("TaskUpdate", { taskId: 7, assignee }, false), /assignee: use "self" or one team UUID/);
+		await assert.rejects(call("TaskUpdate", { taskId: 7, assignee }), /assignee: use "self" or one team UUID/);
 	}
 	for (const operation of Object.values(service)) assert.equal(operation.mock.callCount(), 0);
 
 	const list = tool("TaskList").parameters;
-	assert.ok(Value.Check(list, { assignee: [agentId], createdBy: "self", status: "completed", limit: 100 }));
-	assert.equal(Value.Check(list, { assignee: agentId }), false);
-	assert.equal(Value.Check(list, { limit: 101 }), false);
+	assert.ok(valid(list, { assignee: [agentId], createdBy: "self", status: "completed", limit: 100 }));
+	assert.equal(valid(list, { limit: 101 }), false);
 	const update = tool("TaskUpdate").parameters;
-	assert.ok(Value.Check(update, { taskId: "T#7", assignee: agentId, status: "pending" }));
-	assert.equal(Value.Check(update, { taskId: 7, status: "blocked" }), false);
-	assert.equal(Value.Check(update, { taskId: 7, delete: true }), false);
+	assert.ok(valid(update, { taskId: "T#7", assignee: agentId, status: "pending" }));
+	assert.equal(valid(update, { taskId: 7, status: "blocked" }), false);
+	assert.equal(valid(update, { taskId: 7, delete: true }), false);
+	assert.equal(valid(tool("TaskGet").parameters, {}), false, "taskId is still required");
+	assert.equal(valid(tool("TaskCreate").parameters, { assignee: "self" }), false, "subject is still required");
 });
 
 test("/tasks uses the personal open filter, shows blockers, and handles empty and non-UI views", async () => {

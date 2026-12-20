@@ -1,17 +1,17 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type Static, Type } from "typebox";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { type Static, Type } from "@oh-my-pi/omptype/typebox";
 
-import type { Change, CreateOptions, ListOptions, TaskDetail, TaskSummary, UpdateOptions, Worklist } from "./api.ts";
+import type { AgentFilter, Change, CreateOptions, ListOptions, TaskDetail, TaskSummary, UpdateOptions, Worklist } from "./api.ts";
 
 const uuidPattern = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$/;
 const idPattern = /^(?:T#)?[0-9]+$/;
-const uuid = Type.String({ pattern: uuidPattern.source });
-const assignment = Type.Union([Type.Literal("self"), uuid]);
-const agentFilter = Type.Union([Type.Literal("self"), Type.Literal("all"), Type.Array(uuid, { minItems: 1 })]);
-const taskId = Type.Union([
-	Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
-	Type.String({ pattern: idPattern.source }),
-], { description: "Task ID, e.g. 123 or T#123" });
+// Fields with a raw form the host would rewrite before validation (a number-like string into a number, a scalar
+// into an array, an encoded array into an array) accept any value here and are checked in execute, so a malformed
+// reference gets this tool's own error instead of being silently reinterpreted.
+const assignment = Type.Unknown({ description: '"self" or one team agent UUID' });
+const agentFilter = Type.Unknown({ description: '"self", "all", or a nonempty array of team agent UUIDs' });
+const taskId = Type.Unknown({ description: "Task ID: a positive integer, e.g. 123, or \"T#123\"" });
+const taskIds = Type.Unknown({ description: "Array of task IDs, e.g. [123, \"T#124\"]" });
 const statuses = ["pending", "in_progress", "completed", "cancelled"] as const;
 const subject = Type.String({ minLength: 1 });
 
@@ -19,7 +19,7 @@ const createParams = Type.Object({
 	subject,
 	description: Type.Optional(Type.String()),
 	assignee: Type.Optional(assignment),
-	blockedBy: Type.Optional(Type.Array(taskId)),
+	blockedBy: Type.Optional(taskIds),
 }, { additionalProperties: false });
 
 const listParams = Type.Object({
@@ -43,8 +43,8 @@ const updateParams = Type.Object({
 	assignee: Type.Optional(assignment),
 	status: Type.Optional(Type.Enum(statuses, { type: "string" })),
 	result: Type.Optional(Type.String()),
-	addBlockedBy: Type.Optional(Type.Array(taskId)),
-	removeBlockedBy: Type.Optional(Type.Array(taskId)),
+	addBlockedBy: Type.Optional(taskIds),
+	removeBlockedBy: Type.Optional(taskIds),
 }, { additionalProperties: false });
 
 function parseId(value: unknown, field = "taskId"): number {
@@ -64,45 +64,38 @@ function isUuid(value: unknown): value is string {
 	return typeof value === "string" && uuidPattern.test(value);
 }
 
-function checkAssignment(value: unknown): void {
+function checkAssignment(value: unknown): asserts value is string | undefined {
 	if (value !== undefined && value !== "self" && !isUuid(value)) {
 		throw new Error('assignee: use "self" or one team UUID.');
 	}
 }
 
-function checkFilter(value: unknown, field: string): void {
+function checkFilter(value: unknown, field: string): asserts value is AgentFilter | undefined {
 	if (value === undefined || value === "self" || value === "all") return;
 	if (Array.isArray(value) && value.length > 0 && value.every(isUuid)) return;
 	throw new Error(`${field}: use "self", "all", or a nonempty array of team UUIDs.`);
 }
 
-// Reject invalid raw forms before Pi can coerce a scalar into an array or a non-decimal string into a number.
-function beforeCoercion<T>(check: (params: T) => unknown): (args: unknown) => T {
-	return (args) => {
-		if (args && typeof args === "object" && !Array.isArray(args)) check(args as T);
-		return args as T;
+function createOptions({ blockedBy, assignee, ...rest }: Static<typeof createParams>): CreateOptions {
+	checkAssignment(assignee);
+	return {
+		...rest,
+		...(assignee === undefined ? {} : { assignee }),
+		...(blockedBy === undefined ? {} : { blockedBy: parseIds(blockedBy, "blockedBy") }),
 	};
 }
 
-function createOptions({ blockedBy, ...rest }: Static<typeof createParams>): CreateOptions {
-	checkAssignment(rest.assignee);
-	return { ...rest, ...(blockedBy === undefined ? {} : { blockedBy: parseIds(blockedBy, "blockedBy") }) };
+function listOptions({ assignee, createdBy, ...rest }: Static<typeof listParams>): ListOptions {
+	checkFilter(assignee, "assignee");
+	checkFilter(createdBy, "createdBy");
+	return { ...(assignee === undefined ? {} : { assignee }), ...(createdBy === undefined ? {} : { createdBy }), ...rest };
 }
 
-function listOptions(params: Static<typeof listParams>): ListOptions {
-	checkFilter(params.assignee, "assignee");
-	checkFilter(params.createdBy, "createdBy");
-	return params;
-}
-
-function getId(params: Static<typeof getParams>): number {
-	return parseId(params.taskId);
-}
-
-function updateOptions({ taskId, addBlockedBy, removeBlockedBy, ...rest }: Static<typeof updateParams>): UpdateOptions {
-	checkAssignment(rest.assignee);
+function updateOptions({ taskId, assignee, addBlockedBy, removeBlockedBy, ...rest }: Static<typeof updateParams>): UpdateOptions {
+	checkAssignment(assignee);
 	return {
 		...rest,
+		...(assignee === undefined ? {} : { assignee }),
 		taskId: parseId(taskId),
 		...(addBlockedBy === undefined ? {} : { addBlockedBy: parseIds(addBlockedBy, "addBlockedBy") }),
 		...(removeBlockedBy === undefined ? {} : { removeBlockedBy: parseIds(removeBlockedBy, "removeBlockedBy") }),
@@ -145,7 +138,7 @@ export function registerWorklistTools(pi: ExtensionAPI, getWorklist: (ctx: Exten
 		label: "Create task",
 		description: 'Create a pending task. Assignee defaults to "self"; assigning to another agent, or making your task wait on theirs, notifies them and can wake an idle session.',
 		parameters: createParams,
-		prepareArguments: beforeCoercion(createOptions),
+		approval: "write",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const options = createOptions(params);
 			return changeResult("Created", await getWorklist(ctx).create(options));
@@ -157,7 +150,7 @@ export function registerWorklistTools(pi: ExtensionAPI, getWorklist: (ctx: Exten
 		label: "List tasks",
 		description: 'List tasks (defaults: assignee "self", creator "all", status "open" including blocked). Filters combine with AND; UUIDs within a filter with OR.',
 		parameters: listParams,
-		prepareArguments: beforeCoercion(listOptions),
+		approval: "read",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const options = listOptions(params);
 			const page = await getWorklist(ctx).list(options);
@@ -173,9 +166,9 @@ export function registerWorklistTools(pi: ExtensionAPI, getWorklist: (ctx: Exten
 		label: "Get task",
 		description: "Get task JSON by ID, including closed tasks. Set history to include events. JSON text is capped at 50 KiB.",
 		parameters: getParams,
-		prepareArguments: beforeCoercion(getId),
+		approval: "read",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const id = getId(params);
+			const id = parseId(params.taskId);
 			const task = await getWorklist(ctx).get(id, params.history);
 			const warning = params.history ? "JSON exceeds 50 KiB. Retry without history." : "JSON exceeds 50 KiB; full data is in tool details.";
 			return textResult(boundedText(taskJson(task), JSON.stringify({ id: taskRef(id), warning })), task);
@@ -187,7 +180,7 @@ export function registerWorklistTools(pi: ExtensionAPI, getWorklist: (ctx: Exten
 		label: "Update task",
 		description: "Patch supplied fields without calling TaskGet first. Assigning to another agent notifies them and can wake an idle session. Any agent may add or remove prerequisites (addBlockedBy/removeBlockedBy) on an open task; the task's assignee and the assignees of its open prerequisites are notified, which can wake them. Other edits are assignee-only. Include a nonempty result to complete or cancel delegated work.",
 		parameters: updateParams,
-		prepareArguments: beforeCoercion(updateOptions),
+		approval: "write",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const options = updateOptions(params);
 			return changeResult("Updated", await getWorklist(ctx).update(options));

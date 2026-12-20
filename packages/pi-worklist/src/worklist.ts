@@ -28,7 +28,7 @@ export class LocalWorklist implements Worklist {
 	private async identities(ids: string[]) {
 		const stamp = bindingStamp(this.db, this.session);
 		const resolved = await this.resolve(ids).catch(() => { throw new Error("Could not verify the team registration. Try again."); });
-		if (this.closed) throw new Error("The Pi session changed. Try again in the current session.");
+		if (this.closed) throw new Error("The session changed. Try again in the current session.");
 		// Call this only under BEGIN IMMEDIATE. A delayed lookup cannot take a registration
 		// back from a newer session. Unrelated agents joining do not invalidate a stable self.
 		const bind = () => {
