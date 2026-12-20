@@ -4,11 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { MessageStore } from "pi-durable-inbox";
 
 import watchExtension from "../src/index.ts";
 
-const SESSION = "reload-continuity-session";
+const SESSION = "session-lifecycle-session";
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, what: string): Promise<void> {
 	const deadline = Date.now() + 3_000;
@@ -18,10 +17,11 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, what: string
 	}
 }
 
-function createHarness(extension: typeof watchExtension = watchExtension) {
+function createHarness() {
 	const handlers = new Map<string, (event: any, ctx: any) => Promise<void>>();
 	const tools = new Map<string, any>();
 	const busHandlers = new Map<string, Set<(event: any) => void>>();
+	let currentSession = SESSION;
 	const nativeMessages: Array<Record<string, unknown>> = [];
 	const pi = {
 		events: {
@@ -46,21 +46,25 @@ function createHarness(extension: typeof watchExtension = watchExtension) {
 			nativeMessages.push(message);
 		},
 	};
-	extension(pi as any);
+	watchExtension(pi as any);
 
 	const ctx = {
 		cwd: "/test-project",
 		hasUI: false,
 		ui: { notify() {}, setStatus() {} },
-		sessionManager: { getSessionId: () => SESSION },
+		sessionManager: { getSessionId: () => currentSession },
 	};
 	return {
 		nativeMessages,
-		async start(reason: "startup" | "reload") {
-			await handlers.get("session_start")!({ reason }, ctx);
+		async start() {
+			await handlers.get("session_start")!({}, ctx);
 		},
-		async shutdown(reason: "reload" | "quit") {
-			await handlers.get("session_shutdown")!({ reason }, ctx);
+		async switchTo(id: string, event: "session_switch" | "session_branch" = "session_switch") {
+			currentSession = id;
+			await handlers.get(event)!({ reason: event === "session_branch" ? "fork" : "resume" }, ctx);
+		},
+		async shutdown() {
+			await handlers.get("session_shutdown")!({}, ctx);
 		},
 		async call(name: string, params: Record<string, unknown>) {
 			return tools.get(name).execute(`call-${name}`, params, undefined, undefined, ctx);
@@ -68,8 +72,8 @@ function createHarness(extension: typeof watchExtension = watchExtension) {
 	};
 }
 
-test("reload preserves the live watch process; full restart auto-resumes it", async (t) => {
-	const root = await mkdtemp(join(tmpdir(), "pi-watch-reload-"));
+test("switching sessions stops and restores watches by session id; same id keeps them running", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "pi-watch-session-"));
 	const marker = join(root, "script-pids");
 	const previousRoot = process.env.PI_WATCH_DIR;
 	const previousLogRoot = process.env.PI_WATCH_LOG_DIR;
@@ -77,17 +81,18 @@ test("reload preserves the live watch process; full restart auto-resumes it", as
 	process.env.PI_WATCH_LOG_DIR = join(root, "logs");
 	const harnesses: Array<ReturnType<typeof createHarness>> = [];
 	t.after(async () => {
-		for (const harness of harnesses) await harness.shutdown("quit").catch(() => undefined);
+		for (const harness of harnesses) await harness.shutdown().catch(() => undefined);
 		if (previousRoot === undefined) delete process.env.PI_WATCH_DIR;
 		else process.env.PI_WATCH_DIR = previousRoot;
 		if (previousLogRoot === undefined) delete process.env.PI_WATCH_LOG_DIR;
 		else process.env.PI_WATCH_LOG_DIR = previousLogRoot;
 		await rm(root, { recursive: true, force: true });
 	});
+	const runs = async () => (await readFile(marker, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length;
 
 	const first = createHarness();
 	harnesses.push(first);
-	await first.start("startup");
+	await first.start();
 	const created = await first.call("watch_create_stream", {
 		name: "continuity",
 		run: `echo $$ >> ${marker}; while true; do sleep 1; done`,
@@ -110,83 +115,35 @@ test("reload preserves the live watch process; full restart auto-resumes it", as
 	await waitFor(async () => (await inspect(first)).state.pid !== null, "initial stream PID");
 	const originalPid = (await inspect(first)).state.pid as number;
 
-	await first.shutdown("reload");
-	const reloadSpecifier = "../src/index.ts?reload-continuity";
-	const reloadedExtension = (await import(reloadSpecifier)).default as typeof watchExtension;
-	const second = createHarness(reloadedExtension);
+	await first.switchTo(SESSION);
+	assert.equal((await inspect(first)).state.pid, originalPid, "same-id switch kept the child process");
+	assert.equal(await runs(), 1, "same-id switch did not rerun the command");
+
+	await first.switchTo("other-session", "session_branch");
+	assert.deepEqual((await first.call("watch_list", {})).details.watches, [], "other session does not see the watch");
+
+	await first.switchTo(SESSION);
+	await waitFor(async () => {
+		const state = (await inspect(first)).state;
+		return state.pid !== null && state.pid !== originalPid && (await runs()) === 2;
+	}, "switch-back replacement PID");
+	const restartedPid = (await inspect(first)).state.pid as number;
+
+	await first.shutdown();
+	const second = createHarness();
 	harnesses.push(second);
-	await second.start("reload");
-	assert.equal((await inspect(second)).state.pid, originalPid, "reload adopted the same child process");
-	assert.equal((await readFile(marker, "utf8")).trim().split("\n").length, 1, "reload did not rerun the command");
-
-	await second.shutdown("quit");
-	const restartSpecifier = "../src/index.ts?full-restart-continuity";
-	const restartedExtension = (await import(restartSpecifier)).default as typeof watchExtension;
-	const third = createHarness(restartedExtension);
-	harnesses.push(third);
-	await third.start("startup");
+	await second.start();
 	await waitFor(async () => {
-		const state = (await inspect(third)).state;
-		const runs = (await readFile(marker, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length;
-		return state.pid !== null && state.pid !== originalPid && runs === 2;
-	}, "full-restart replacement PID and command write");
-	assert.equal((await readFile(marker, "utf8")).trim().split("\n").length, 2, "full restart ran the command once more");
+		const state = (await inspect(second)).state;
+		return state.pid !== null && state.pid !== restartedPid && (await runs()) === 3;
+	}, "restart replacement PID");
 
-	const paused = await third.call("watch_pause", { name: "continuity" });
+	const paused = await second.call("watch_pause", { name: "continuity" });
 	assert.deepEqual(paused.content, [{ type: "text", text: "Watch paused." }]);
-	const resumed = await third.call("watch_resume", { name: "continuity" });
+	const resumed = await second.call("watch_resume", { name: "continuity" });
 	assert.deepEqual(resumed.content, [{ type: "text", text: "Watch resumed." }]);
-	const removed = await third.call("watch_remove", { name: "continuity" });
+	const removed = await second.call("watch_remove", { name: "continuity" });
 	assert.deepEqual(removed.content, [{ type: "text", text: "Watch removed." }]);
-});
-
-test("reload preserves removed-watch sender identity and awaits durable notification receipts", async (t) => {
-	const root = await mkdtemp(join(tmpdir(), "pi-watch-reload-identity-"));
-	const previousRoot = process.env.PI_WATCH_DIR;
-	const previousLogRoot = process.env.PI_WATCH_LOG_DIR;
-	process.env.PI_WATCH_DIR = root;
-	process.env.PI_WATCH_LOG_DIR = join(root, "logs");
-	const first = createHarness();
-	let second: ReturnType<typeof createHarness> | undefined;
-	t.after(async () => {
-		await second?.shutdown("quit").catch(() => undefined);
-		await first.shutdown("quit").catch(() => undefined);
-		if (previousRoot === undefined) delete process.env.PI_WATCH_DIR;
-		else process.env.PI_WATCH_DIR = previousRoot;
-		if (previousLogRoot === undefined) delete process.env.PI_WATCH_LOG_DIR;
-		else process.env.PI_WATCH_LOG_DIR = previousLogRoot;
-		await rm(root, { recursive: true, force: true });
-	});
-
-	await first.start("startup");
-	await first.call("watch_create_stream", {
-		name: "removed-stream",
-		run: "echo final; while true; do sleep 1; done",
-		max_events: 1,
-	});
-	await waitFor(() => first.nativeMessages.length === 1, "initial capped notification");
-	const outbox = new MessageStore(join(root, "outbox"));
-	const initialNotification = first.nativeMessages[0] as any;
-	const [initialMessage] = await outbox.readInbox(SESSION, { messageId: initialNotification.details.messageId });
-	const watchId = initialMessage!.metadata.from.slice("watch:".length);
-	await first.shutdown("reload");
-
-	// Simulate the final capped/removed-watch alert becoming visible to the
-	// replacement runtime's backlog scan.
-	const pending = await outbox.sendDirect({ from: `watch:${watchId}`, to: SESSION, body: "Final alert" });
-	const reloadSpecifier = "../src/index.ts?reload-removed-identity";
-	const reloadedExtension = (await import(reloadSpecifier)).default as typeof watchExtension;
-	second = createHarness(reloadedExtension);
-	await second.start("reload");
-	await waitFor(() => second!.nativeMessages.length === 1, "removed-watch notification");
-	const notification = second.nativeMessages[0] as any;
-	assert.equal(notification.details.senderName, 'watch "removed-stream" (stream)');
-	await waitFor(async () => {
-		const [message] = await outbox.readInbox(SESSION, { messageId: pending.metadata.id });
-		return message?.read_at !== null;
-	}, "durable watch receipt");
-	const [receipt] = await outbox.readInbox(SESSION, { messageId: pending.metadata.id });
-	assert.equal(receipt?.read_at !== null, true);
 });
 
 test("watch_export returns only export metadata and survives watch removal", async (t) => {
@@ -197,14 +154,14 @@ test("watch_export returns only export metadata and survives watch removal", asy
 	process.env.PI_WATCH_LOG_DIR = join(root, "logs");
 	const harness = createHarness();
 	t.after(async () => {
-		await harness.shutdown("quit").catch(() => undefined);
+		await harness.shutdown().catch(() => undefined);
 		if (previousRoot === undefined) delete process.env.PI_WATCH_DIR;
 		else process.env.PI_WATCH_DIR = previousRoot;
 		if (previousLogRoot === undefined) delete process.env.PI_WATCH_LOG_DIR;
 		else process.env.PI_WATCH_LOG_DIR = previousLogRoot;
 		await rm(root, { recursive: true, force: true });
 	});
-	await harness.start("startup");
+	await harness.start();
 	await harness.call("watch_create_stream", {
 		name: "export-tool",
 		run: "for i in $(seq 1 75); do echo line-$i; done; exit 0",

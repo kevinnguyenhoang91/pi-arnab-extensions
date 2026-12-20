@@ -3,9 +3,8 @@ export type WatchMode = "poll" | "stream";
 export type WatchStatus = "running" | "paused" | "stopped";
 
 /**
- * A watch definition is everything needed to recreate the watch. Running
- * processes survive in-process reload through a supervisor handoff; full Pi
- * restart recreates only watches with persisted running intent.
+ * A watch definition is everything needed to recreate the watch. Resuming the
+ * owning session recreates only watches with persisted running intent.
  */
 export interface WatchDefinition {
 	id: string;

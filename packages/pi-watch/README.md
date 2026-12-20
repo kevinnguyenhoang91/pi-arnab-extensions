@@ -1,6 +1,6 @@
 # pi-watch
 
-Durable watches for Pi agents. Register a command once; get an inbox
+Durable watches for OMP (oh-my-pi) agents. Register a command once; get an inbox
 notification when it has something to say — zero tokens while nothing
 happens.
 
@@ -25,10 +25,14 @@ Creation and lifecycle mutations return concise acknowledgments without echoing
 the supplied watch name. Use the inspection tools when current state is needed
 rather than receiving a redundant definition echo.
 
+- Approval tiers: `watch_create_poll`/`watch_create_stream` run the command you
+  give them (`exec`); `watch_list`, `watch_inspect`, `watch_tail` only read
+  (`read`); `watch_pause`, `watch_resume`, `watch_remove`, `watch_export`
+  change state or write files (`write`).
 - `watch_list` returns compact status/scheduling summaries; `watch_inspect` is the
   deliberate full-definition view, including the command and runtime details.
 - `watch_list`, `watch_inspect`, `watch_pause`, `watch_resume`, `watch_remove`
-  operate only on watches owned by the current Pi session. Watch names must be
+  operate only on watches owned by the current OMP session. Watch names must be
   unique within a session; different sessions may reuse the same name.
 - `watch_tail(name, lines=50)` — recent retained output with
   `[stdout]:` / `[stderr]:` prefixes and a synthesized `[status]:` trailer
@@ -50,8 +54,8 @@ Semantics:
   without an extra `on_finish` notice. Temporary output is deleted with the
   watch; script state remains on disk for forensics. Pause/resume does not reset
   the budget; create a new watch after automatic removal to re-arm.
-- Notifications are visible custom Pi messages with a compact `[watch]`
-  renderer. Active runs are steered immediately; Pi starts a new run when the
+- Notifications are visible custom OMP messages with a compact `[watch]`
+  renderer. Active runs are steered immediately; OMP starts a new run when the
   session is idle. Delivery never enters the user-input path or modifies an
   unfinished editor draft.
 - Deliveries are rate-limited (15s floor per watch plus a short grace window
@@ -63,7 +67,7 @@ Semantics:
   `WATCH_NAME`, `WATCH_MODE`). Watch commands must be idempotent; keep cursors
   in `$WATCH_STATE` so restarts do not re-notify old events. Full restart
   relaunches stream commands; checkpoint time-sensitive progress there.
-- The Pi footer shows `👀 N/M watchers active` for the current session, with
+- The OMP footer shows `👀 N/M watchers active` for the current session, with
   `· X paused` and `· X broken` suffixes only when needed. Paused uses yellow
   foreground and persistent broken state uses red foreground. The entire status
   item is blue when every retained watcher is active and amber whenever any
@@ -71,9 +75,10 @@ Semantics:
   hidden entirely when the session has no watches; `NO_COLOR` disables all ANSI
   styling.
 - Definitions persist on disk under `~/.pi/pi-watch/` (override with
-  `PI_WATCH_DIR`) and remain bound to their owning session ID. Running watches
-  survive `/reload` without a process stop/start cycle. On a full Pi shutdown
-  their scripts stop, and resuming the exact owning session automatically
+  `PI_WATCH_DIR`) and remain bound to their owning session ID. When OMP exits, or
+  switches or forks to a different session, the old session's scripts stop;
+  re-opening a session file with the same session ID keeps them running.
+  Resuming the exact owning session later automatically
   starts them again while preserving any remaining scheduled delay; overdue
   checks run immediately. Paused, explicitly stopped, and cleanly completed
   watches remain inactive. `watch_resume` remains available for manual re-arming.
@@ -83,7 +88,7 @@ Semantics:
   session startup.
 
 Docs and usage examples (periodic wakeup, file-change notifier, GitHub issue
-watcher) ship in the tool descriptions and guidelines.
+watcher) ship in the tool descriptions.
 
 ## Output lifecycle
 
@@ -120,11 +125,11 @@ explicit permanent copy; never copy only the current internal segment.
 ## Process durability design
 
 **Maintainer design decision:** do not use `nohup` or otherwise try to keep
-watch processes alive across a Pi restart. Treat every full Pi restart as if it
+watch processes alive across an OMP restart or session switch. Treat every OMP restart as if it
 were a full system restart: recovery must work when every old process is gone.
 Persist only definitions, running intent, schedules, and `$WATCH_STATE`, then
-create fresh processes on exact-session resume. The sole process-preserving
-path is an in-process `/reload` supervisor handoff. Changing this design
+create fresh processes on exact-session resume. Watch processes are
+preserved only while their session stays open. Changing this design
 requires Arnab's explicit authorization.
 
 ## Development

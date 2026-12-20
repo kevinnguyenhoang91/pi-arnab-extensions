@@ -1,9 +1,8 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { Type } from "@oh-my-pi/omptype/typebox";
 import { InboxDelivery, MessageStore, sendNativeNotification } from "pi-durable-inbox";
 import { temporaryOutputRoot } from "pi-output-store";
 
@@ -38,28 +37,6 @@ interface WatchNotificationDetails {
 	messageId: string;
 }
 
-interface WatchReloadBridge {
-	supervisor: WatchSupervisor;
-	knownWatches?: Map<string, WatchDefinition>;
-	sessionId: string;
-	root: string;
-}
-
-// /reload replaces the extension runtime in the same Pi process. Keep the
-// supervisor itself alive so watch scripts, timers, and in-memory rate limiting
-// continue without a stop/start cycle. Full process shutdown never uses this.
-const WATCH_RELOAD_BRIDGE_KEY = Symbol.for("pi-watch.reload-bridge");
-
-function takeWatchReloadBridge(): WatchReloadBridge | null {
-	const bridge = (Reflect.get(globalThis, WATCH_RELOAD_BRIDGE_KEY) ?? null) as WatchReloadBridge | null;
-	Reflect.deleteProperty(globalThis, WATCH_RELOAD_BRIDGE_KEY);
-	return bridge;
-}
-
-function storeWatchReloadBridge(bridge: WatchReloadBridge): void {
-	Reflect.set(globalThis, WATCH_RELOAD_BRIDGE_KEY, bridge);
-}
-
 function toolResult(data: unknown) {
 	return {
 		content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
@@ -76,7 +53,7 @@ const DECISION_RULE =
 	"If the command finishes quickly and answers \"did it happen? yes/no\", use watch_create_poll (the exit code speaks: 0 = silence, non-zero = notification with its output). " +
 	"If the command runs continuously and announces things as they happen, use watch_create_stream (each stdout line speaks; only stdout can notify, stderr is captured to the watch log). " +
 	"Watches are durable: definitions persist until watch_remove or automatic removal at max_events. " +
-	"Running watches survive /reload without interruption and auto-resume after a full Pi restart only in their owning session, preserving any remaining scheduled delay; commands must be idempotent and use $WATCH_STATE for checkpoints.";
+	"Running watches stop when their session is closed or switched away from and auto-resume when that exact session is opened again, preserving any remaining scheduled delay; commands must be idempotent and use $WATCH_STATE for checkpoints.";
 
 const USAGE_GUIDANCE =
 	"Watches are best suited for recurring alerts or continuous monitoring. " +
@@ -111,7 +88,7 @@ export default function watchExtension(pi: ExtensionAPI) {
 		await outbox.sendDirect({ from: `watch:${watch.id}`, to: watch.session_id, body });
 	};
 	const onStateChange = () => refreshWatchStatus();
-	let supervisor = new WatchSupervisor(registry, deliver, { onStateChange });
+	const supervisor = new WatchSupervisor(registry, deliver, { onStateChange });
 	let statusApiUnsub: (() => void) | undefined = registerWatchStatusApi(pi, () => supervisor.list(owningSessionId()));
 	let delivery: InboxDelivery | undefined;
 	let sessionId: string | undefined;
@@ -121,7 +98,8 @@ export default function watchExtension(pi: ExtensionAPI) {
 		const details = message.details;
 		const sender = details?.senderName ?? "Watch notification";
 		const id = details?.messageId ? ` ${theme.fg("dim", `(${details.messageId})`)}` : "";
-		return new Text(`${theme.fg("accent", "[watch]")} ${theme.fg("accent", sender)}${id}`, 0, 0);
+		const line = `${theme.fg("accent", "[watch]")} ${theme.fg("accent", sender)}${id}`;
+		return { render: () => [line] };
 	});
 	// Set in session_start if another extension owns one of our tool names.
 	// Every tool call refuses to run, loudly, instead of silently executing a
@@ -175,7 +153,7 @@ export default function watchExtension(pi: ExtensionAPI) {
 					content: prompt,
 					details: { senderName: sender.name, messageId: message.metadata.id },
 				});
-				// Acknowledge within the tracked delivery queue so reload teardown
+				// Acknowledge within the tracked delivery queue so session teardown
 				// waits for the durable receipt before the next backlog scan.
 				await outbox.markRead(message.metadata.to ?? "", message.metadata.id).catch(() => undefined);
 			},
@@ -186,10 +164,37 @@ export default function watchExtension(pi: ExtensionAPI) {
 		await delivery.start(sessionId);
 	}
 
-	pi.on("session_start", async (_event, ctx) => {
+	// Bind the session the context now shows: restore its running watches and
+	// start delivering its backlog.
+	async function bindSession(ctx: ExtensionContext): Promise<void> {
+		knownWatches.clear();
+		const definitions = await supervisor.restore(ctx.sessionManager.getSessionId());
+		for (const definition of definitions) knownWatches.set(definition.id, definition);
+		await startDelivery(ctx);
+		statusUi = ctx.hasUI ? ctx.ui : undefined;
+		refreshWatchStatus();
+	}
+
+	// Stop the bound session's scripts (running intent stays persisted for its
+	// later resume) and its delivery.
+	async function unbindSession(): Promise<void> {
 		statusUi?.setStatus("pi-watch", undefined);
 		statusUi = undefined;
 		sessionId = undefined;
+		await supervisor.shutdown();
+		await delivery?.stop();
+		delivery = undefined;
+	}
+
+	// A switch or fork to another session id leaves the old session; the same id
+	// (a re-opened session file) keeps every watch running.
+	async function followSession(ctx: ExtensionContext): Promise<void> {
+		if (ctx.sessionManager.getSessionId() === sessionId) return;
+		await unbindSession();
+		await bindSession(ctx);
+	}
+
+	pi.on("session_start", async (_event, ctx) => {
 		// Loud collision guard, deferred past extension loading (action methods
 		// like getAllTools are not allowed while extensions load): every
 		// watch_* tool must be ours; if another extension shadowed one, all
@@ -205,43 +210,16 @@ export default function watchExtension(pi: ExtensionAPI) {
 				"Resolve the conflict; watch_* tool calls will fail until it is fixed.";
 			if (ctx.hasUI) ctx.ui.notify(loadConflict, "error");
 		}
-		await delivery?.stop();
-		delivery = undefined;
-		knownWatches.clear();
-		const nextSessionId = ctx.sessionManager.getSessionId();
-		const bridge = takeWatchReloadBridge();
-		let definitions: WatchDefinition[];
-		if (bridge && _event?.reason === "reload" && bridge.sessionId === nextSessionId && bridge.root === root) {
-			supervisor = bridge.supervisor;
-			supervisor.rebind(deliver, onStateChange);
-			for (const [id, definition] of bridge.knownWatches ?? []) knownWatches.set(id, definition);
-			definitions = supervisor.list(nextSessionId).map(({ definition }) => definition);
-		} else {
-			// A mismatched abandoned bridge must never leak processes into another
-			// session. Its shutdown preserves intent for its own later resume.
-			if (bridge) await bridge.supervisor.shutdown();
-			definitions = await supervisor.restore(nextSessionId);
-		}
-		for (const definition of definitions) knownWatches.set(definition.id, definition);
-		await startDelivery(ctx);
-		statusUi = ctx.hasUI ? ctx.ui : undefined;
-		refreshWatchStatus();
+		await followSession(ctx);
 	});
 
-	pi.on("session_shutdown", async (event) => {
-		statusUi?.setStatus("pi-watch", undefined);
-		statusUi = undefined;
-		const previousSessionId = sessionId;
-		sessionId = undefined;
+	pi.on("session_switch", (_event, ctx) => followSession(ctx));
+	pi.on("session_branch", (_event, ctx) => followSession(ctx));
+
+	pi.on("session_shutdown", async () => {
 		statusApiUnsub?.();
 		statusApiUnsub = undefined;
-		if (event?.reason === "reload" && previousSessionId) {
-			storeWatchReloadBridge({ supervisor, knownWatches, sessionId: previousSessionId, root });
-		} else {
-			await supervisor.shutdown();
-		}
-		await delivery?.stop();
-		delivery = undefined;
+		await unbindSession();
 	});
 
 	pi.registerTool({
@@ -255,16 +233,13 @@ export default function watchExtension(pi: ExtensionAPI) {
 			"initial_delay_seconds postpones the very first run (default 0 = run immediately, which establishes the change-detection baseline). " +
 			"Every fired notification ends with a stats footer: its sequence number and the time since the previous event. " +
 			"max_events is an optional lifetime cap on alert events; reaching it delivers the final batch, deletes temporary output, and removes the watch (script state remains on disk). " +
-			`Scripts get a private state directory in $WATCH_STATE (cursor files survive restarts). ${DECISION_RULE}\n${POLL_EXAMPLE}`,
-		promptSnippet: "Create a durable poll watch: re-runs a check command, notifies when its exit code is non-zero",
-		promptGuidelines: [
-			"Use watch_create_poll when the user asks to monitor, watch, or be alerted about an external condition a short command can check.",
-			USAGE_GUIDANCE,
-			"Set max_events=1 for a one-shot alert: the first exit-1 event is delivered, then the watch is automatically removed.",
-			"End poll commands with an explicit exit code: 0 for \"nothing to say\", 1 (with output) for \"event\", and never rely on a failing command's accidental exit code.",
-			"Keep per-run state in $WATCH_STATE so a restarted watch does not re-notify old events.",
-		],
-		executionMode: "sequential",
+			"Scripts get a private state directory in $WATCH_STATE (cursor files survive restarts). " +
+			"Use it when the user asks to monitor, watch, or be alerted about an external condition a short command can check. " +
+			"Set max_events=1 for a one-shot alert: the first exit-1 event is delivered, then the watch is automatically removed. " +
+			"End poll commands with an explicit exit code: 0 for \"nothing to say\", 1 (with output) for \"event\", and never rely on a failing command's accidental exit code. " +
+			"Keep per-run state in $WATCH_STATE so a restarted watch does not re-notify old events. " +
+			`${USAGE_GUIDANCE} ${DECISION_RULE}\n${POLL_EXAMPLE}`,
+		approval: "exec",
 		parameters: Type.Object({
 			name: Type.String({ description: "Unique watch name in this session (no '/')" }),
 			run: Type.String({ description: "Check command, run via bash -c; must exit quickly" }),
@@ -304,17 +279,11 @@ export default function watchExtension(pi: ExtensionAPI) {
 			"any other exit or signal is reported once as \"broke\" and the script restarts with backoff. " +
 			"There is no watch-level polling: the script owns its own cadence. Scripts get a private state directory in $WATCH_STATE. " +
 			"max_events is an optional lifetime cap on matching stdout events; reaching it delivers the final batch and removes the watch without an extra finish notification. " +
-			`${DECISION_RULE}\n${STREAM_EXAMPLE}`,
-		promptSnippet: "Create a durable stream watch: runs a listener command once, notifies per matching stdout line",
-		promptGuidelines: [
-			"Use watch_create_stream for push-style sources (tail -f, journalctl -f, inotify waiters, socket listeners) or when the command announces events as they happen.",
-			USAGE_GUIDANCE,
-			"For a one-shot stream alert, set max_events=1: the first matching stdout line is delivered, then the watch is automatically removed.",
-			`Use watch_create_poll for quick yes/no checks instead; ${DECISION_RULE}`,
-			"Only stdout can notify; use stderr for diagnostics you want logged but never delivered.",
-			"Full Pi/system restart relaunches stream commands from the beginning; checkpoint any required time-sensitive progress in $WATCH_STATE.",
-		],
-		executionMode: "sequential",
+			"Use it for push-style sources (tail -f, journalctl -f, inotify waiters, socket listeners) or when the command announces events as they happen; use watch_create_poll for quick yes/no checks instead. " +
+			"For a one-shot stream alert, set max_events=1. " +
+			"Resuming the session relaunches stream commands from the beginning; checkpoint any required time-sensitive progress in $WATCH_STATE. " +
+			`${USAGE_GUIDANCE} ${DECISION_RULE}\n${STREAM_EXAMPLE}`,
+		approval: "exec",
 		parameters: Type.Object({
 			name: Type.String({ description: "Unique watch name in this session (no '/')" }),
 			run: Type.String({ description: "Listener command, run once via bash -c; expected to run long" }),
@@ -344,8 +313,8 @@ export default function watchExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "watch_list",
 		label: "List watches",
-		description: "List the current session's watches with mode, status, and scheduling details. Running watches survive /reload without interruption and auto-resume after a full Pi restart only in their owning session; paused and stopped watches remain inactive.",
-		promptSnippet: "List the current session's durable watches and their statuses",
+		description: "List the current session's watches with mode, status, and scheduling details. Running watches auto-resume only when their owning session is opened again; paused and stopped watches remain inactive.",
+		approval: "read",
 		parameters: Type.Object({}),
 		async execute() {
 		guardConflicts();
@@ -368,7 +337,7 @@ export default function watchExtension(pi: ExtensionAPI) {
 		name: "watch_inspect",
 		label: "Inspect watch",
 		description: "Show one watch's definition, runtime state, and recent status.",
-		promptSnippet: "Inspect one durable watch's definition and runtime state",
+		approval: "read",
 		parameters: Type.Object({
 			name: Type.String({ description: "Watch name" }),
 		}),
@@ -385,9 +354,8 @@ export default function watchExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "watch_pause",
 		label: "Pause watch",
-		description: "Pause a watch: stop its script and suspend scheduling. Events are not generated while paused. Paused watches do not auto-resume on reload or restart.",
-		promptSnippet: "Pause a durable watch without deleting its definition",
-		executionMode: "sequential",
+		description: "Pause a watch: stop its script and suspend scheduling. Events are not generated while paused. Paused watches do not auto-resume when the session is opened again.",
+		approval: "write",
 		parameters: Type.Object({
 			name: Type.String({ description: "Watch name" }),
 		}),
@@ -406,8 +374,7 @@ export default function watchExtension(pi: ExtensionAPI) {
 		name: "watch_resume",
 		label: "Resume watch",
 		description: "Resume a paused or stopped watch: restart its script and scheduling.",
-		promptSnippet: "Resume a paused or stopped durable watch",
-		executionMode: "sequential",
+		approval: "write",
 		parameters: Type.Object({
 			name: Type.String({ description: "Watch name" }),
 		}),
@@ -426,8 +393,7 @@ export default function watchExtension(pi: ExtensionAPI) {
 		name: "watch_remove",
 		label: "Remove watch",
 		description: "Permanently remove a watch: stop its script, delete its definition, and delete all temporary output segments. Script state is kept for forensics.",
-		promptSnippet: "Permanently remove a watch and its temporary output while retaining script state",
-		executionMode: "sequential",
+		approval: "write",
 		parameters: Type.Object({
 			name: Type.String({ description: "Watch name" }),
 		}),
@@ -448,7 +414,7 @@ export default function watchExtension(pi: ExtensionAPI) {
 		description:
 			"Read recent retained output from a watch's private temporary log. Lines are prefixed [stdout]: or [stderr]:; a final synthesized [status]: line reports live state " +
 			"(\"script is still running\", \"script exited with code N\", \"watch is paused\", or restart scheduling). Output uses two-segment byte rotation; omitted_lines is returned only when older lines were physically discarded.",
-		promptSnippet: "Read a watch's captured stdout/stderr tail and its live status",
+		approval: "read",
 		parameters: Type.Object({
 			name: Type.String({ description: "Watch name" }),
 			lines: Type.Optional(Type.Number({ description: "Number of log lines to read; default 50" })),
@@ -472,13 +438,9 @@ export default function watchExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "watch_export",
 		label: "Export watch output",
-		description: "Atomically save a consistent point-in-time snapshot of all retained watch output to an explicit destination. Exports both retained segments in chronological order and is not limited by the watch_tail line cap. Existing destinations are refused unless overwrite is true. Exported files survive watch removal. Automatic max_events removal still deletes internal output, so export before removal when preservation is required.",
-		promptSnippet: "Save all retained watch output to a permanent file",
-		promptGuidelines: [
-			"Use watch_export only when retained output must be saved permanently; use watch_tail for ordinary bounded inspection.",
-			"For a running watch, the snapshot includes output captured at export time. Relative destinations resolve against the session working directory.",
-			"Export before watch_remove or automatic max_events removal if the output must be preserved. Exported files are never removed by watch lifecycle operations.",
-		],
+		description: "Atomically save a consistent point-in-time snapshot of all retained watch output to an explicit destination. Exports both retained segments in chronological order and is not limited by the watch_tail line cap. Existing destinations are refused unless overwrite is true. Exported files survive watch removal and are never removed by watch lifecycle operations. Automatic max_events removal still deletes internal output, so export before removal when preservation is required. " +
+			"Use it only when retained output must be saved permanently; use watch_tail for ordinary bounded inspection. For a running watch, the snapshot includes output captured at export time. Relative destinations resolve against the session working directory.",
+		approval: "write",
 		parameters: Type.Object({
 			name: Type.String({ description: "Watch name" }),
 			path: Type.String({ minLength: 1, description: "Destination file path, absolute or relative to the session working directory" }),

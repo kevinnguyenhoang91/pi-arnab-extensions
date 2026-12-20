@@ -69,19 +69,18 @@ interface SupervisorOptions {
 }
 
 /**
- * Owns watch processes and notification semantics. Live supervisors bridge
- * in-process reloads; full shutdown persists running intent for exact-session
- * auto-resume.
+ * Owns watch processes and notification semantics. Shutdown persists running
+ * intent for exact-session auto-resume.
  */
 export class WatchSupervisor {
 	private readonly registry: WatchRegistry;
-	private deliver: Deliver;
+	private readonly deliver: Deliver;
 	private readonly eventRateFloorMs: number;
 	private readonly graceMs: number;
 	private readonly streamBackoffBaseMs: number;
 	private readonly streamBackoffMaxMs: number;
 	private readonly minEverySeconds: number;
-	private onStateChange: (() => void) | undefined;
+	private readonly onStateChange: (() => void) | undefined;
 	private shuttingDown = false;
 	private readonly entries = new Map<string, WatchEntry>();
 
@@ -94,12 +93,6 @@ export class WatchSupervisor {
 		this.streamBackoffMaxMs = options.streamBackoffMaxMs ?? STREAM_BACKOFF_MAX_MS;
 		this.minEverySeconds = options.minEverySeconds ?? MIN_EVERY_SECONDS;
 		this.onStateChange = options.onStateChange;
-	}
-
-	/** Rebind extension-owned callbacks when /reload adopts this live supervisor. */
-	rebind(deliver: Deliver, onStateChange: (() => void) | undefined): void {
-		this.deliver = deliver;
-		this.onStateChange = onStateChange;
 	}
 
 	/**
@@ -127,11 +120,11 @@ export class WatchSupervisor {
 			if (remainingMs > 0) {
 				entry.timer = setTimeout(() => {
 					entry.state.next_run_at = null;
-					void this.startEntry(entry);
+					this.detach(entry, this.startEntry(entry));
 				}, remainingMs);
 			} else {
 				entry.state.next_run_at = null;
-				void this.startEntry(entry);
+				this.detach(entry, this.startEntry(entry));
 			}
 		}
 		return definitions;
@@ -210,10 +203,10 @@ export class WatchSupervisor {
 			await this.registry.saveState(definition.id, entry.state);
 			entry.timer = setTimeout(() => {
 				entry.state.next_run_at = null;
-				void this.pollTick(entry);
+				this.detach(entry, this.pollTick(entry));
 			}, initialDelayMs);
 		} else {
-			void this.startEntry(entry);
+			this.detach(entry, this.startEntry(entry));
 		}
 		return definition;
 	}
@@ -253,7 +246,7 @@ export class WatchSupervisor {
 		await this.registry.saveState(entry.definition.id, entry.state);
 		this.onStateChange?.();
 		await this.registry.appendLog(entry.definition.id, "[status]: resumed");
-		void this.startEntry(entry);
+		this.detach(entry, this.startEntry(entry));
 	}
 
 	async remove(name: string, sessionId: string): Promise<void> {
@@ -407,7 +400,7 @@ export class WatchSupervisor {
 		if (!this.shuttingDown) {
 			entry.timer = setTimeout(() => {
 				entry.state.next_run_at = null;
-				void this.pollTick(entry);
+				this.detach(entry, this.pollTick(entry));
 			}, everyMs);
 		}
 	}
@@ -423,7 +416,7 @@ export class WatchSupervisor {
 		this.attachLineReaders(entry, child, (line, stream) => {
 			if (stream === "stderr") return;
 			if (line.trim() === "") return;
-			if (!matcher || matcher.test(line)) void this.event(entry, line);
+			if (!matcher || matcher.test(line)) this.detach(entry, this.event(entry, line));
 		});
 		child.on("close", (code, signal) => {
 			this.trackFinalization(entry, () => this.streamFinished(entry, child, code, signal));
@@ -475,7 +468,7 @@ export class WatchSupervisor {
 		if (!this.shuttingDown) {
 			entry.timer = setTimeout(() => {
 				entry.state.next_run_at = null;
-				void this.streamStart(entry);
+				this.detach(entry, this.streamStart(entry));
 			}, backoffMs);
 		}
 		await this.registry.closeLog(definition.id);
@@ -526,7 +519,11 @@ export class WatchSupervisor {
 		for (const [stream, readable] of [["stdout", child.stdout], ["stderr", child.stderr]] as const) {
 			if (!readable) continue;
 			const reader = createInterface({ input: readable });
-			entry.outputDrains.push(new Promise<void>((resolve) => reader.once("close", resolve)));
+			let closed = false;
+			entry.outputDrains.push(new Promise<void>((resolve) => reader.once("close", () => {
+				closed = true;
+				resolve();
+			})));
 			reader.on("line", (line) => {
 				reader.pause();
 				const pending = this.registry.appendLog(entry.definition.id, `[${stream}]: ${line}`)
@@ -534,7 +531,8 @@ export class WatchSupervisor {
 					.then(() => { onLine(line, stream); })
 					.finally(() => {
 						entry.pendingOutput.delete(pending);
-						reader.resume();
+						// Resuming a closed reader throws (ERR_USE_AFTER_CLOSE).
+						if (!closed) reader.resume();
 					});
 				entry.pendingOutput.add(pending);
 			});
@@ -709,6 +707,11 @@ export class WatchSupervisor {
 				.appendLog(entry.definition.id, `[status]: delivery error: ${(error as Error).message}`)
 				.catch(() => undefined);
 		}
+	}
+
+	/** Run detached work (timer and stream callbacks) so a failure is logged, never an unhandled rejection. */
+	private detach(entry: WatchEntry, work: Promise<void>): void {
+		work.catch((error: unknown) => this.logStatus(entry, `error: ${error instanceof Error ? error.message : String(error)}`));
 	}
 
 	private async logStatus(entry: WatchEntry, text: string): Promise<void> {
