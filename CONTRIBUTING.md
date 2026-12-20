@@ -8,7 +8,7 @@ If an agent wrote any of the code, list its model name (prefer the exact provide
 
 ## Test the change in use
 
-Exercise functional changes in the runtime they affect, not just in unit tests. An isolated Pi session, test hub, or browser fixture is fine; production access isn't required. In the PR, describe the setup, what you tried, and what happened. If you couldn't run a live check, say why and spell out what's still unverified so reviewers can decide whether it needs testing before merge.
+Exercise functional changes in the runtime they affect, not just in unit tests. An isolated OMP session (for example `omp --profile <scratch> -e <entry>`), test hub, or browser fixture is fine; production access isn't required. In the PR, describe the setup, what you tried, and what happened. If you couldn't run a live check, say why and spell out what's still unverified so reviewers can decide whether it needs testing before merge.
 
 For a visible change, prefer a screenshot or short video attached directly to the PR. Use fictional or sanitized data; don't include credentials, private conversations, or identifying details. Don't commit PR screenshots, videos, or other test recordings to the repository. For non-visual changes, short reproduction steps and observed results are more useful than a screenshot.
 

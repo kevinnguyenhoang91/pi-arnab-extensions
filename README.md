@@ -1,6 +1,6 @@
 # pi-arnab-extensions
 
-**Run a team of [Pi](https://pi.dev/) agents without micromanaging them.**
+**Run a team of [OMP](https://omp.sh/) agents without micromanaging them.**
 
 Give an agent a standing role as team lead and a goal to work toward. The lead works out who should do what, and you step in when the team needs a decision or gets blocked. A message can steer an agent that is already working or start a turn in one that is idle. Messages and replies are stored locally so coordination doesn’t depend on a terminal or browser staying open.
 
@@ -10,23 +10,23 @@ Give an agent a standing role as team lead and a goal to work toward. The lead w
 
 ## Get started
 
-With Pi and Node.js 22.19 or newer, install the default extensions:
+With [OMP](https://omp.sh/) (oh-my-pi) 19.8 or newer, install the default extensions:
 
 ```bash
-pi install git:github.com/hirak99/pi-arnab-extensions@main
+omp install git:github.com/hirak99/pi-arnab-extensions@main
 ```
 
 > [!NOTE]
 > **Want the web interface shown above?** The default install does not start
-> the Team Console hub or load its Pi bridge. If you're an agent setting this
+> the Team Console hub or load its bridge. If you're an agent setting this
 > up for someone, ask whether they want the web interface. If they do, follow
 > the [Team Console setup guide](packages/pi-team-console/README.md#setup).
-> For a personal setup, load the bridge by default for their Pi sessions and
+> For a personal setup, load the bridge by default for their OMP sessions and
 > start with one Console account and no access rules. Registered agents and
 > eligible connected sessions are visible without an allowlist. You can
 > [limit access later](packages/pi-team-console/docs/configuration.md#access-who-may-see-and-talk-to-which-agent).
 
-Start Pi in your first agent's working directory and ask it to register with a name and responsibilities, for example:
+Start `omp` in your first agent's working directory and ask it to register with a name and responsibilities, for example:
 
 > Register as Build Lead in the engineering team. Coordinate changes to the build and ask me before releasing.
 
@@ -34,9 +34,9 @@ Start Pi in your first agent's working directory and ask it to register with a n
 
 > Assign the Linux and macOS checks to separate teammates. Review the release once both checks pass.
 
-Already using `pi-tasks`? Worklist warns and leaves it in charge. Team Console still supports its session files. See [choosing a task provider](docs/installation.md#choose-a-task-provider).
+Worklist is separate from OMP's built-in `todo` list: `todo` tracks the steps of the current session, Worklist holds tasks that outlive a session and can be delegated to teammates. See [choosing what to load](docs/installation.md#choose-which-extensions-load).
 
-Follow the [first-agent recipe](recipes/getting-started/README.md) to add more agents, or ask your agent to read it and walk you through it. Team members on the same machine need the same team state directory. The [installation guide](docs/installation.md) explains local installs and how to enable the optional web or Discord interface. Review extensions before installing them: they run with Pi's operating-system permissions.
+Follow the [first-agent recipe](recipes/getting-started/README.md) to add more agents, or ask your agent to read it and walk you through it. Team members on the same machine need the same team state directory. The [installation guide](docs/installation.md) explains local installs and how to enable the optional web or Discord interface. Review extensions before installing them: they run with OMP's operating-system permissions.
 
 ## What's included
 

@@ -4,9 +4,9 @@
 
 A lead that plans and delegates may benefit from a stronger reasoning model.
 Other agents can use models suited to their work and budget. There is no
-team-wide model requirement. Use Pi's `/model` or the [Console model picker](../packages/pi-team-console/docs/using-the-console.md#choose-a-model-and-thinking-level)
+team-wide model requirement. Use OMP's `/model` or the [Console model picker](../packages/pi-team-console/docs/using-the-console.md#choose-a-model-and-thinking-level)
 to switch an agent when the session is idle. Provider availability depends on
-what the operator has configured in Pi.
+what the operator has configured in OMP.
 
 ## Limit the context you carry forward
 

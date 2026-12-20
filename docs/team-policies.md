@@ -1,6 +1,6 @@
 # Team policies and guidelines
 
-A team member is a named Pi session with standing responsibilities. The
+A team member is a named OMP session with standing responsibilities. The
 registry helps agents find each other; the duties you give them define who
 leads, who does the work, and which decisions belong to a person. You can have
 more than one lead. For example, a build lead can coordinate releases while an

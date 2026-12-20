@@ -1,60 +1,65 @@
 # Install and run the extensions
 
-Start with Pi and Node.js 22.19 or newer. To load Agentic Team, Worklist, Watch,
+Start with [OMP](https://omp.sh/) (oh-my-pi) 19.8 or newer. The extensions run
+inside OMP's own runtime; Node.js 22.19 or newer is needed only to run the Team
+Console hub or to develop in a checkout. To load Agentic Team, Worklist, Watch,
 Background Jobs and Compact At, install the Git package:
 
 ```bash
-pi install git:github.com/hirak99/pi-arnab-extensions@main
+omp install git:github.com/hirak99/pi-arnab-extensions@main
 ```
 
-If you have a checkout instead, install its dependencies and use its absolute path:
+If you have a checkout instead, install its dependencies and link it, so OMP
+loads the files in place:
 
 ```bash
 cd /path/to/pi-arnab-extensions
 npm install
-pi install /path/to/pi-arnab-extensions
+omp plugin link /path/to/pi-arnab-extensions
 ```
 
-To load only Agentic Team from a checkout, use a resource filter on the package
-in `~/.pi/agent/settings.json` (replace the path, and keep your other settings):
-
-```json
-{
-  "packages": [
-    {
-      "source": "/path/to/pi-arnab-extensions",
-      "extensions": ["packages/agentic-team/src/index.ts"]
-    }
-  ]
-}
-```
-
-Review the package before enabling it. Extensions execute with Pi's OS
+Review the package before enabling it. Extensions execute with OMP's OS
 permissions; neither the team registry nor a console user's access grants
-sandbox a Pi process.
+sandbox an OMP process.
 
-## Choose a task provider
+## Choose which extensions load
 
-[Worklist](../packages/pi-worklist/README.md) is included by default. It works
-on its own and is the recommended provider for delegating work between agents.
-`/tasks` shows your own list, but sessions sharing the same local database can
-read each other's tasks. Use separate `PI_WORKLIST_DIR` directories to keep
-unrelated work apart. A package filter like the one above loads only the
-extensions you list.
+Each extension is a feature of the `pi-arnab-extensions` plugin. List them and
+see which are enabled:
 
-If `pi-tasks` or another extension already provides a Worklist tool or `/tasks`
-at startup, Worklist warns and stays off. An installed but disabled package
-is not a conflict. To choose a provider, run `pi config` in a terminal
-(`pi config --local` for project overrides):
+```bash
+omp plugin features pi-arnab-extensions
+```
 
-- **Keep `pi-tasks`:** disable the suite's `packages/pi-worklist/src/index.ts`
-  to stop the warning. Team Console still reads `pi-tasks` session files.
-- **Switch to Worklist:** disable `@tintinweb/pi-tasks` and leave Worklist enabled.
-  Worklist does not import or modify old task files. Note any outstanding work
-  before switching; old task numbers do not identify the same work in Worklist.
+| Feature | Loaded by default |
+| --- | --- |
+| `agentic-team` | yes |
+| `worklist` | yes |
+| `background-jobs` | yes |
+| `watch` | yes |
+| `compact-at` | yes |
+| `team-console` | no |
+| `discord-remote` | no |
 
-Run `/reload` in each affected idle session and check `/tasks`. To switch back,
-reverse the selection and reload. The two providers keep separate stores.
+To change the selection, pass the complete list with `--set`. OMP stores the
+list you give it, so name every feature you want, defaults included. For
+example, to load only Agentic Team and Worklist:
+
+```bash
+omp plugin features pi-arnab-extensions --set agentic-team,worklist
+```
+
+Restart running `omp` sessions to apply a change: OMP loads extension code once
+per process, and its `/reload` command reloads context files, not extensions.
+The same applies after updating the package with `omp plugin upgrade`.
+
+[Worklist](../packages/pi-worklist/README.md) is the recommended way to delegate
+work between agents. `/tasks` shows your own list, but sessions sharing the same
+local database can read each other's tasks. Use separate `PI_WORKLIST_DIR`
+directories to keep unrelated work apart. OMP's built-in `todo` list is
+unrelated: it tracks the current session's steps and is not shared. If another
+extension already provides a Worklist tool or `/tasks` at startup, Worklist
+warns and stays off; disable one of the two and restart.
 
 ## Run the first agent
 
@@ -63,34 +68,36 @@ that work together need the same `PI_TEAM_DIR` on the host; if none set it,
 they use `~/.pi/agentic-team/`. Run `/team-agent-register` with duties, or ask
 the agent to call `team_register`. Use `team_list_agents` to find teammates.
 [Agentic Team](../packages/agentic-team/README.md) documents registration and
-messaging in detail.
+messaging in detail. OMP subagents started with the `task` tool are not team
+members: they do not register or receive team messages.
 
 ## Add an interface if you need one
 
-A `git:` install leaves the checkout at the location Pi reports. Use that
-checkout for the optional setup below, or use a separate explicit clone. Neither
-interface loads by default, and `team_*` is available without either one.
+`omp plugin list` shows where the plugin is installed. Use that checkout for the
+optional setup below, or use a separate explicit clone. Neither interface loads
+by default, and `team_*` is available without either one.
 
 ### Team Console
 
 The [Team Console setup guide](../packages/pi-team-console/README.md#setup)
-walks through starting the hub, loading the Pi bridge, and checking the connection
-with `/web status`. The hub and bridges run on the same host under the same OS
-account. Before enabling remote access, read the [access rules](../packages/pi-team-console/docs/configuration.md#access-who-may-see-and-talk-to-which-agent)
+walks through starting the hub, enabling the `team-console` feature, and
+checking the connection with `/web status`. The hub and bridges run on the same
+host under the same OS account. Before enabling remote access, read the
+[access rules](../packages/pi-team-console/docs/configuration.md#access-who-may-see-and-talk-to-which-agent)
 and [deployment guide](../packages/pi-team-console/docs/deployment.md).
 
 ### Discord Remote
 
-From the monorepo root, install the workspace dependencies and build Discord Remote:
+Enable the `discord-remote` feature alongside the ones you already use, for
+example:
 
 ```bash
-npm install
-npm run build
+omp plugin features pi-arnab-extensions --set agentic-team,worklist,background-jobs,watch,compact-at,discord-remote
 ```
 
-Load `packages/discord-remote/dist/index.js` by absolute path: pass it to
-`pi -e` for one invocation or add it to `extensions` in `~/.pi/agent/settings.json`
-for future sessions. Start Pi from the project directory where you want to work.
-Then follow [Bot setup](../packages/discord-remote/README.md#bot-setup) to
-configure the bot and connect. The npm package named `pi-discord-remote` is the
-upstream project, not this workspace build.
+To try it in one invocation instead, pass its entry by absolute path:
+`omp -e /path/to/pi-arnab-extensions/packages/discord-remote/extensions/index.ts`.
+Start `omp` from the project directory where you want to work. Then follow
+[Bot setup](../packages/discord-remote/README.md#bot-setup) to configure the bot
+and connect. The npm package named `pi-discord-remote` is the upstream Pi
+project, not this workspace build.
